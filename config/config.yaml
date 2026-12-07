@@ -1,0 +1,39 @@
+# norak-lab-solar-forecast 全局配置文件
+
+data:
+  raw_dir: "data"
+  interim_dir: "data/interim"
+  processed_dir: "data/processed"
+  external_dir: "data/external"
+  file_glob: "*.csv.gz"
+  time_col: "日期"
+  timezone: "Asia/Shanghai"
+  target_col: "active_power_kw"
+  resample_freq: "15min"
+
+features:
+  # 滞后步长（基于 resample_freq="15min"：4 步=1h，96 步=24h）
+  lag_steps: [1, 2, 4, 8, 96, 192]
+  rolling_windows: [4, 12, 24]
+  # 可选：填写电站经纬度后，可启用 pvlib 天文辐射特征
+  site_latitude: null
+  site_longitude: null
+
+model:
+  type: "lightgbm"  # 可选: lightgbm, xgboost, lstm
+  val_days: 30
+  test_days: 30
+  random_state: 42
+  lgb_params:
+    n_estimators: 800
+    learning_rate: 0.03
+    num_leaves: 31
+    subsample: 0.8
+    colsample_bytree: 0.8
+    objective: "regression"
+    metric: "rmse"
+    random_state: 42
+    n_jobs: -1
+
+evaluation:
+  daytime_min_power_kw: 0.05  # 过滤夜间零发电时段用于有效白天评估
