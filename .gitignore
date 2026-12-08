@@ -16,7 +16,7 @@ env/
 # Jupyter / Colab
 .ipynb_checkpoints/
 
-# Processed & intermediate data (keep raw data/*.csv.gz and .gitkeep)
+# Processed & intermediate data (keep data/raw/ and .gitkeep)
 data/interim/*
 !data/interim/.gitkeep
 data/processed/*

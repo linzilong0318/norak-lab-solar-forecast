@@ -1,39 +1,86 @@
-# norak-lab-solar-forecast 全局配置文件
+# norak-lab-solar-forecast 全局配置文件（Stage 3 清洗对齐后更新）
+
+site:
+  name: "诺雅克实验中心光伏场站"
+  latitude: 31.024458
+  longitude: 121.154053
+  timezone: "Asia/Shanghai"
 
 data:
-  raw_dir: "data"
+  raw_dir: "data/raw"
+  raw_inverters_dir: "data/raw/inverters"
+  raw_weather_path: "data/raw/weather/诺雅克实验中心EC天气历史观测.csv"
+  raw_sensor_path: "data/raw/sensor/诺雅克实验中心环境传感器数据.csv"
   interim_dir: "data/interim"
   processed_dir: "data/processed"
   external_dir: "data/external"
-  file_glob: "*.csv.gz"
-  time_col: "日期"
-  timezone: "Asia/Shanghai"
-  target_col: "active_power_kw"
   resample_freq: "15min"
+  timestamp_alignment: "left"  # 统一左端点标注 [t, t+15min)，物理中点 t+7.5min
 
-features:
-  # 滞后步长（基于 resample_freq="15min"：4 步=1h，96 步=24h）
-  lag_steps: [1, 2, 4, 8, 96, 192]
-  rolling_windows: [4, 12, 24]
-  # 可选：填写电站经纬度后，可启用 pvlib 天文辐射特征
-  site_latitude: null
-  site_longitude: null
+stations:
+  停车场南-1号光伏:
+    device_id: "680dda2034148a7a9a1f80ff"
+    area_group: "停车场南"
+    inverter_model: "parking_30kw"
+    rated_kw: 30.0
+    active: true
+    notes: "存在两级硬削顶限功率（3kW -> 10kW）"
+  停车场南-2号光伏:
+    device_id: "680dda6f34148a7a9a1f8107"
+    area_group: "停车场南"
+    inverter_model: "parking_30kw"
+    rated_kw: 30.0
+    active: true
+    notes: "2025-07重构为半压1串+满压3串，冬季存在遮挡低谷"
+  停车场南-3号光伏:
+    device_id: "680dda126be7cd0602d43ee6"
+    area_group: "停车场南"
+    inverter_model: "parking_30kw"
+    rated_kw: 30.0
+    active: true
+    notes: "全程稳定基准机，数据止于2026-10-31"
+  停车场北-4号光伏:
+    device_id: "680dda76f068df4a1c955326"
+    area_group: "停车场北"
+    inverter_model: "parking_30kw"
+    rated_kw: 30.0
+    active: false
+    notes: "2026-01-22起停更，当前阶段暂忽略，待与运维核实"
+  停车场北-5号光伏:
+    device_id: "680dda61f068df4a1c955320"
+    area_group: "停车场北"
+    inverter_model: "parking_30kw"
+    rated_kw: 30.0
+    active: true
+    notes: "2026-04~05由5串拆至2串，数据止于2026-10-28"
+  楼顶-1号光伏:
+    device_id: "673951f7816a2339b5d45333"
+    area_group: "楼顶"
+    inverter_model: "rooftop_new_120kw"
+    rated_kw: 120.0
+    active: true
+    notes: "新机型120kW，12路MPPT/24路PV电流，存在14->8->9串变点"
+  楼顶-2号光伏:
+    device_id: "689410ea816a2339b551cdcb"
+    area_group: "楼顶"
+    inverter_model: "rooftop_150kw"
+    rated_kw: 150.0
+    active: true
+    notes: "150kW机型，6路MPPT/24路PV电流电压，2026-04-23~06-12含10x电流Bug"
+  楼顶-3号光伏:
+    device_id: "68be8d3d816a2339b507bfc4"
+    area_group: "楼顶"
+    inverter_model: "rooftop_150kw"
+    rated_kw: 150.0
+    active: true
+    notes: "150kW机型，无状态列，PV13为弱串，2026-10-23增容至14串"
 
-model:
-  type: "lightgbm"  # 可选: lightgbm, xgboost, lstm
-  val_days: 30
-  test_days: 30
-  random_state: 42
-  lgb_params:
-    n_estimators: 800
-    learning_rate: 0.03
-    num_leaves: 31
-    subsample: 0.8
-    colsample_bytree: 0.8
-    objective: "regression"
-    metric: "rmse"
-    random_state: 42
-    n_jobs: -1
+forecast:
+  inference_freq: "15min"  # 每15分钟滚动推理一次
+  horizon_steps: 96        # 每次预测未来96个点（24小时）
+  target_col: "active_power_kw"
+  standardized_target_col: "power_norm"
+  capacity_method: "channel_a_telemetry"  # 现阶段仅启用通道A（组串/MPPT遥测）
 
 evaluation:
-  daytime_min_power_kw: 0.05  # 过滤夜间零发电时段用于有效白天评估
+  daytime_elevation_deg: 0.0  # 使用太阳高度角 > 0° 定义白天评估集

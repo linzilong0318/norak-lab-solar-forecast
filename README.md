@@ -1,44 +1,40 @@
 # norak-lab-solar-forecast
 
-太阳能光伏功率预测机器学习项目（适配 Google Drive + Google Colab 开发工作流）。
+诺雅克实验中心光伏场站 **15 分钟颗粒度、未来 96 步（24 小时）滚动光伏功率预测**项目（`uv` 环境管理 + Notebook 交互式实验主线）。
 
-## 数据集说明 (`data/`)
+## 场站基础信息
 
-仓库当前包含 8 个光伏电站的原始运行数据（`.csv.gz`，UTF-8 BOM，UTC+08:00）：
-
-| 电站类别 | 文件示例 | 关键差异 |
-| :--- | :--- | :--- |
-| 停车场北/南（5 站） | `停车场南-1号光伏_*.csv.gz` | 18 列，`有功功率(W)`，含电网三相电流电压、`逆变器状态`（注：北-4号末列为 `总发电量(kWh)`，其余为 `当日发电量(kWh)`） |
-| 楼顶-1号（1 站） | `楼顶-1号光伏_*.csv.gz` | 52 列，`有功功率(W)`，12 路 MPPT，24 路 PV 电流，含 `运行状态` |
-| 楼顶-2号（1 站） | `楼顶-2号光伏_*.csv.gz` | 64 列，`有功功率(kW)`，6 路 MPPT，24 路 PV 电流/电压，含 `运行状态` |
-| 楼顶-3号（1 站） | `楼顶-3号光伏_*.csv.gz` | 63 列，`有功功率(kW)`，6 路 MPPT，24 路 PV 电流/电压，无 `运行状态` 列 |
-
-`src/data/loader.py` 已自动完成：
-- UTF-8 BOM 解析与时间戳标准转换（`+08:00`）
-- 功率单位统一（自动识别 `有功功率(W)` 与 `有功功率(kW)`，统一输出为 `active_power_kw`）
-- 电站元数据解析与可选重采样（如 `15min`）
+- **精确经纬度**：`31.024458°N, 121.154053°E`（上海松江，时区 `Asia/Shanghai`, UTC+08:00）
+- **活跃建模逆变器（7 台）**：
+  - 停车场机型（`parking_30kw`，30 kW）：`停车场南-1/2/3号`、`停车场北-5号`（注：`停车场北-4号` 自 `2026-01-22` 停更，暂忽略待与运维确认，原始文件保留归档）
+  - 楼顶新机型（`rooftop_new_120kw`，120 kW）：`楼顶-1号`
+  - 楼顶大机型（`rooftop_150kw`，150 kW）：`楼顶-2号`、`楼顶-3号`
 
 ## 目录结构
 
-- `config/config.yaml`: 全局配置（数据路径、重采样频率、特征工程与模型超参数）
-- `data/`: 原始压缩数据集（只读）以及 `interim/`、`processed/`、`external/` 分层目录
-- `notebooks/`: Colab 交互式开发与 EDA Notebook
-- `src/`: 可安装 Python 工程包（`utils`、`data`、`features`、`models`、`evaluation`）
-- `models/`: 模型检查点（`checkpoints/`）与序列化产物（`registry/`）
-- `tests/`: 单元测试
+```text
+norak-lab-solar-forecast/
+├── config/
+│   └── config.yaml                   # 场站经纬度、机型元数据与路径配置
+├── data/
+│   ├── raw/                          # 原始只读数据（按数据源分层归档）
+│   │   ├── inverters/                # 8 台逆变器原始 .csv.gz 文件
+│   │   ├── weather/                  # EC 历史气象观测原始 CSV
+│   │   └── sensor/                   # 场站环境传感器原始 CSV
+│   ├── interim/                      # 各数据源独立清洗与 15min 左对齐中间表 (.parquet)
+│   ├── processed/                    # 最终干净建模基表、日度通道 A 容量表与元数据 (.parquet / .json)
+│   └── external/                     # 预留外部数据（如未来第三方实时预报快照）
+├── docs/                             # 带编号阶段文档与可视化图表 (docs/figures/)
+├── notebooks/                        # 带编号阶段实验 Notebook（现阶段开发主线）
+└── pyproject.toml & uv.lock          # uv 虚拟环境与依赖锁文件
+```
 
-## Google Colab 快速开始
+## 快速开始（`uv` 本地环境）
 
-1. 在 Colab 中打开 `notebooks/01_colab_setup_and_eda.ipynb`
-2. 挂载 Google Drive 并进入仓库目录：
-   ```python
-   from google.colab import drive
-   drive.mount('/content/drive')
-   %cd /content/drive/MyDrive/norak-lab-solar-forecast
-   ```
-3. 安装项目依赖并运行测试：
-   ```bash
-   pip install -r requirements.txt
-   pip install -e . --no-deps
-   pytest -q
-   ```
+```bash
+# 1. 创建/同步 Python 3.12 虚拟环境
+uv sync --python 3.12
+
+# 2. 启动 Jupyter Lab（或直接在 IDE 中选择 .venv 作为 Notebook Kernel）
+uv run jupyter lab
+```
