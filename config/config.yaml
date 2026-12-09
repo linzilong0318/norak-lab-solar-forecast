@@ -1,12 +1,18 @@
-# norak-lab-solar-forecast 全局配置文件（Stage 3 清洗对齐后更新）
+# ==============================================================================
+# norak-lab-solar-forecast 全局配置文件
+# 业务目标：每 15 分钟滚动输出「未来 24 小时（96 步）短期」与「未来 4 小时（16 步）超短期」光伏功率预测
+# 存储约定：全部中间表与处理表统一保存为 UTF-8 with BOM (.csv)，便于直接用 Excel/IDE 审阅
+# ==============================================================================
 
 site:
   name: "诺雅克实验中心光伏场站"
-  latitude: 31.024458
-  longitude: 121.154053
-  timezone: "Asia/Shanghai"
+  latitude: 31.024458          # 上海松江精确纬度（°N）
+  longitude: 121.154053        # 上海松江精确经度（°E）
+  altitude_m: 5.0              # 场站海拔（米）
+  timezone: "Asia/Shanghai"    # 统一北京时间 UTC+08:00
 
 data:
+  storage_format: "csv"        # 统一存储格式（utf-8-sig 编码）
   raw_dir: "data/raw"
   raw_inverters_dir: "data/raw/inverters"
   raw_weather_path: "data/raw/weather/诺雅克实验中心EC天气历史观测.csv"
@@ -14,9 +20,57 @@ data:
   interim_dir: "data/interim"
   processed_dir: "data/processed"
   external_dir: "data/external"
+  # Open-Meteo ECMWF IFS 历史预报存档（均已换算为商业 EC HRES 单位，小时级 CSV）
+  external_weather:
+    ifs9km_day0: "data/external/ecmwf_ifs9km_day0_hourly.csv"          # 9 km 0~6h 近实况初始场（2025-04-20 ~ 2026-12-02）
+    ifs9km_day1: "data/external/ecmwf_ifs9km_prev_day1_hourly.csv"     # 9 km 提前 24h 真实预报（2025-10-01 ~ 2026-12-02）
+    ifs025_day1: "data/external/ecmwf_ifs025_prev_day1_hourly.csv"     # 0.25° 提前 24h 真实预报（全周期补齐源）
+    ifs025_day2: "data/external/ecmwf_ifs025_prev_day2_hourly.csv"     # 0.25° 提前 48h 预报（压力测试对照）
   resample_freq: "15min"
-  timestamp_alignment: "left"  # 统一左端点标注 [t, t+15min)，物理中点 t+7.5min
+  timestamp_alignment: "left"  # 全局统一左端点标注 [t, t+15min)，物理中点为 t+7.5min
 
+weather:
+  # 线上商业版 EC HRES 接口提供的完整字段（单位：t2m K, sp Pa, rh/云量 [0,1], ws10m m/s, tp/sf mm/h, ssrd/ssr W/m²）
+  commercial_hres_fields:
+    - "t2m"
+    - "rh"
+    - "sp"
+    - "ws10m"
+    - "tcc"
+    - "lcc"
+    - "mcc"
+    - "hcc"
+    - "tp"
+    - "sf"
+    - "ssrd"
+    - "ssr"
+  # 建模主线允许使用的气象基础列（云量仅使用总云量 tcc；商业接口不含 direct/diffuse）
+  modeling_weather_fields:
+    - "ssrd"
+    - "tcc"
+    - "t2m"
+    - "ws10m"
+    - "rh"
+    - "sp"
+    - "tp"
+    - "sf"
+  # 严禁进入建模与特征的禁用列（防止线上不可用或引入冗余）
+  disallowed_fields:
+    - "direct_radiation"
+    - "diffuse_radiation"
+    - "direct_normal_irradiance"
+    - "lcc"
+    - "mcc"
+    - "hcc"
+  # 1h -> 15min 物理相位对齐偏移（经基准机与环境传感器偏移扫描实证确定）
+  alignment:
+    flux_shift_min: -37.5      # 累计/平均通量 (ssrd, ssr, tp, sf)：整点 H:00 代表 [H-1, H] 均值，物理中点 H-30m 对齐左标注 t+7.5m
+    state_shift_min: -30.0     # 状态量 (t2m, sp, rh, ws10m, tcc)：经实测温压双变量扫描的最优对齐偏移
+  default_train_source: "ifs9km_day0"
+  default_eval_source: "ifs9km_day1_filled"
+  microclimate_daytime_temp_bias_c: 2.08  # 离线传感器标定的白天场站局地热岛温差（°C），用于 Faiman 背板温度估算
+
+# 8 台光伏逆变器元数据（7 台活跃建模，总额定 540 kW；停车场北-4号自 2026-01-22 停更暂归档忽略）
 stations:
   停车场南-1号光伏:
     device_id: "680dda2034148a7a9a1f80ff"
@@ -24,63 +78,135 @@ stations:
     inverter_model: "parking_30kw"
     rated_kw: 30.0
     active: true
-    notes: "存在两级硬削顶限功率（3kW -> 10kW）"
+    notes: "长期存在主动限功率硬削顶（3.2 kW -> 10.3 kW），通道A采用硬件斜率锁定 + 实时削顶上限"
   停车场南-2号光伏:
     device_id: "680dda6f34148a7a9a1f8107"
     area_group: "停车场南"
     inverter_model: "parking_30kw"
     rated_kw: 30.0
     active: true
-    notes: "2025-07重构为半压1串+满压3串，冬季存在遮挡低谷"
+    notes: "2025-07-20 重构为半压1串+满压3串，冬季低高度角存在显著局部遮挡"
   停车场南-3号光伏:
     device_id: "680dda126be7cd0602d43ee6"
     area_group: "停车场南"
     inverter_model: "parking_30kw"
     rated_kw: 30.0
     active: true
-    notes: "全程稳定基准机，数据止于2026-10-31"
+    notes: "全程硬件稳定的基准机，数据止于 2026-10-31"
   停车场北-4号光伏:
     device_id: "680dda76f068df4a1c955326"
     area_group: "停车场北"
     inverter_model: "parking_30kw"
     rated_kw: 30.0
     active: false
-    notes: "2026-01-22起停更，当前阶段暂忽略，待与运维核实"
+    notes: "2026-01-22 起停更，原始文件保留在 data/raw/inverters/，暂不参与建模"
   停车场北-5号光伏:
     device_id: "680dda61f068df4a1c955320"
     area_group: "停车场北"
     inverter_model: "parking_30kw"
     rated_kw: 30.0
     active: true
-    notes: "2026-04~05由5串拆至2串，数据止于2026-10-28"
+    notes: "2026-04~06 由5串拆至2串（~27.7 kW -> ~9.1 kW），数据止于 2026-10-28"
   楼顶-1号光伏:
     device_id: "673951f7816a2339b5d45333"
     area_group: "楼顶"
     inverter_model: "rooftop_new_120kw"
     rated_kw: 120.0
     active: true
-    notes: "新机型120kW，12路MPPT/24路PV电流，存在14->8->9串变点"
+    notes: "120kW 机型，24路PV电流，存在 14 -> 8 -> 9 串阶跃变点"
   楼顶-2号光伏:
     device_id: "689410ea816a2339b551cdcb"
     area_group: "楼顶"
     inverter_model: "rooftop_150kw"
     rated_kw: 150.0
     active: true
-    notes: "150kW机型，6路MPPT/24路PV电流电压，2026-04-23~06-12含10x电流Bug"
+    notes: "150kW 机型，24路PV电流电压，2026-04-23~06-12 含 10x 电流采集Bug（自动修复）"
   楼顶-3号光伏:
     device_id: "68be8d3d816a2339b507bfc4"
     area_group: "楼顶"
     inverter_model: "rooftop_150kw"
     rated_kw: 150.0
     active: true
-    notes: "150kW机型，无状态列，PV13为弱串，2026-10-23增容至14串"
+    notes: "150kW 机型，无状态列，PV13为弱串，2026-10-23 增容至14串"
 
+# 通道 A（直流组串/MPPT遥测）硬件有效容量与限功率削顶配置
+capacity:
+  method: "channel_a_hardware_segment"       # 统一为硬件拓扑段内常数容量，季节与遮挡交由模型学习
+  causal_cutoff: "issue_date_minus_1"        # 推理与评测严格按起报时刻所在自然日 d-1 截断（零跨日泄露）
+  train_label_mode: "segment_retrospective"  # 训练折内使用同拓扑段稳健常数容量，抑制变点当天标签噪声
+  v_25c_curtail_threshold_v: 660.0           # 温度补偿直流母线电压 > 660V 判定为主动限功率削顶
+  south1_hardware_slope_kw: 20.8             # 南-1 初始物理斜率先验（kW），后续由未削顶高太阳日自动收敛
+
+# 双模型滚动推理配置
 forecast:
-  inference_freq: "15min"  # 每15分钟滚动推理一次
-  horizon_steps: 96        # 每次预测未来96个点（24小时）
+  inference_freq: "15min"                    # 每 15 分钟触发一次滚动预测
+  horizon_steps: 96                          # 短期默认 96 步（24 小时）
   target_col: "active_power_kw"
   standardized_target_col: "power_norm"
-  capacity_method: "channel_a_telemetry"  # 现阶段仅启用通道A（组串/MPPT遥测）
+  capacity_method: "channel_a_hardware_segment"
+  short_term_24h:
+    horizon_steps: 96                        # 24h 短期基座模型（未来 96 个 15min 步）
+    target_col: "active_power_kw"
+    standardized_target_col: "power_norm"
+  ultrashort_term_4h:
+    horizon_steps: 16                        # 4h 超短期精修模型（未来 16 个 15min 步）
+    coupling_mode: "oof_residual"            # 基于 24h 折外（OOF）预测学习步长条件残差
+    site_sky_reference_stations:             # 1min 高信噪比楼顶三机作为全站实时天空参考
+      - "楼顶-1号光伏"
+      - "楼顶-2号光伏"
+      - "楼顶-3号光伏"
+    handoff_smooth_steps: 16
 
+# 评测指标与验证切分配置
 evaluation:
-  daytime_elevation_deg: 0.0  # 使用太阳高度角 > 0° 定义白天评估集
+  # 准确率公式: Accuracy = (1 - RMSE / denominator) * 100%
+  # 可配置分母: "rated_kw"（当前默认：铭牌额定功率）| "effective_kw"（通道A有效容量均值）| "online_kw"（削顶后可用容量）
+  denominator_mode: "rated_kw"
+  daytime_elevation_deg: 0.0                 # 太阳高度角 > 0° 定义天文白天，同时固定汇报全天与白天双口径
+  postprocess_upper_ratio: 1.15              # 物理上限保护：1.15 * 额定功率（允许短时超发同时拦截极端外推）
+  bootstrap_n: 1000                          # 日级配对 Bootstrap 重采样次数
+  bootstrap_unit: "date"                     # 以自然日为最小重采样单元，避免日内自相关高估显著性
+  ultrashort_step_buckets:
+    "15min (h=1)": [1, 1]
+    "30min (h=2)": [2, 2]
+    "1h (h=1..4)": [1, 4]
+    "2h (h=5..8)": [5, 8]
+    "4h (h=9..16)": [9, 16]
+    "all_4h (h=1..16)": [1, 16]
+  # 6 折跨季节滚动扩展窗口 CV（主决策依据，全部由 9 km Day-1 预报 100% 覆盖）
+  cv_folds:
+    - name: "Fold_1_Winter_Dec"
+      train_end: "2025-11-30"
+      val_start: "2025-12-01"
+      val_end: "2025-12-31"
+    - name: "Fold_2_WinterSpring_Feb"
+      train_end: "2026-01-31"
+      val_start: "2026-02-01"
+      val_end: "2026-02-28"
+    - name: "Fold_3_Spring_Apr"
+      train_end: "2026-03-31"
+      val_start: "2026-04-01"
+      val_end: "2026-04-30"
+    - name: "Fold_4_Meiyu_Jun"
+      train_end: "2026-05-31"
+      val_start: "2026-06-01"
+      val_end: "2026-06-30"
+    - name: "Fold_5_Summer_Aug"
+      train_end: "2026-07-31"
+      val_start: "2026-08-01"
+      val_end: "2026-08-31"
+    - name: "Fold_6_Autumn_Oct"
+      train_end: "2026-09-24"
+      val_start: "2026-09-25"
+      val_end: "2026-10-25"
+  # 封存的 36 天末期盲测集（严禁参与特征筛选、架构选择与调参，仅最终锁模一次性出分）
+  holdout:
+    name: "Holdout_LateAutumn_Nov"
+    train_end: "2026-10-25"
+    val_start: "2026-10-26"
+    val_end: "2026-11-30"
+  # 辅助月度留出分块 CV（前后各隔离 3 天，用于稳态特征筛选参考）
+  blocked_aux_cv:
+    enabled: true
+    unit: "month"
+    embargo_days: 3

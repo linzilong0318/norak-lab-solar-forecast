@@ -1,40 +1,97 @@
 # norak-lab-solar-forecast
 
-诺雅克实验中心光伏场站 **15 分钟颗粒度、未来 96 步（24 小时）滚动光伏功率预测**项目（`uv` 环境管理 + Notebook 交互式实验主线）。
+诺雅克实验中心光伏场站 **每 15 分钟滚动光伏功率预测**工程，包含 **24 小时短期预测（96 步）** 与 **4 小时超短期预测（16 步）** 双模型线上协同体系。项目采用 **轻量核心库 `src/norak_solar/` + 阶段交互式 Notebook + 单元测试防线** 架构，全部数据资产统一以 **UTF-8-SIG `.csv`** 存储，兼容本地 `uv` 环境与 Google Colab。
 
-## 场站基础信息
+---
 
-- **精确经纬度**：`31.024458°N, 121.154053°E`（上海松江，时区 `Asia/Shanghai`, UTC+08:00）
-- **活跃建模逆变器（7 台）**：
-  - 停车场机型（`parking_30kw`，30 kW）：`停车场南-1/2/3号`、`停车场北-5号`（注：`停车场北-4号` 自 `2026-01-22` 停更，暂忽略待与运维确认，原始文件保留归档）
-  - 楼顶新机型（`rooftop_new_120kw`，120 kW）：`楼顶-1号`
-  - 楼顶大机型（`rooftop_150kw`，150 kW）：`楼顶-2号`、`楼顶-3号`
+## 1. 场站与业务目标速览
 
-## 目录结构
+- **场站精确坐标**：`31.024458°N, 121.154053°E`（上海松江诺雅克实验中心，海拔约 `5 m`，时区 `Asia/Shanghai`, UTC+08:00）。
+- **活跃建模机组（7 台，总铭牌装机 540 kW）**：
+  - **停车场区域**（`parking_30kw`，单台 `30 kW`）：`停车场南-1号`、`停车场南-2号`、`停车场南-3号`、`停车场北-5号`（注：`停车场北-4号` 自 `2026-01-22` 停更，已归档排除）。
+  - **楼顶区域**：`楼顶-1号`（`rooftop_new_120kw`，`120 kW`）、`楼顶-2号` & `楼顶-3号`（`rooftop_150kw`，各 `150 kW`）。
+- **双模型每 15 分钟滚动协同交付**：
+  1. **24h 短期基座模型（未来 96 步）**：纯商业版 EC HRES 气象预报 + `pvlib` 精确天文几何 + Channel A 因果硬件装机与限电削顶，**不依赖实时功率滞后**，断联时可独立兜底。
+  2. **4h 超短期精修模型（未来 16 步）**：在 24h 基座严格折外（OOF）预测之上学习步长条件残差，融合截至 `t_obs = t0 - 15min` 的自身实时状态与楼顶 1 分钟高信噪比天空参考，实现 `15m ~ 4h` 精度跃升且与 24h 第 17 步无缝拼接。
+- **核心评测口径**：
+  $$\text{Accuracy} = \left(1 - \frac{\text{RMSE}}{P_{\text{denom}}}\right) \times 100\%$$
+  分母 $P_{\text{denom}}$ 在 [`config/config.yaml`](config/config.yaml) 中可配置（默认铭牌容量 `rated_kw`），强制同时汇报 **全天准确率（含夜间精确归零）** 与 **白天准确率（`solar_elevation > 0°`）**。
+
+---
+
+## 2. 端到端数据与建模流水线
+
+```mermaid
+flowchart LR
+    A["多源原始数据<br/>8台逆变器 .csv.gz<br/>ECMWF IFS 9km 存档 .csv<br/>场站环境传感器 .csv"] --> B["阶段 02: 深度 EDA<br/>断档/相位滞后/电气变点/10x Bug 溯源"]
+    B --> C["阶段 03: 清洗与标准化<br/>-37.5m kt 升频 + Channel A 硬件装机<br/>导出 Day-0 / Day-1 CSV 基表"]
+    C --> D["阶段 04: 评测与基线<br/>6折跨季节 CV + 36天封存 Holdout<br/>建立 B0_24h / B1_24h / B2_24h / B0_4h"]
+    D --> E["阶段 05: 特征工程与消融<br/>F0 → F1a → F2 → F3 → 逆向剪枝<br/>锁定 23 维 Clean23 (仅需 4 个气象字段)"]
+    E --> F["阶段 06: 24h 短期基座建模<br/>M1/M3/M2 + Day-0/Day-1 适配<br/>产出严格 OOF 预测"]
+    F --> G["阶段 07: 4h 超短期残差精修<br/>实时遥测 + 楼顶参考 + 16步分桶评测<br/>一次性解封 36天 Holdout 验收"]
+```
+
+---
+
+## 3. 目录结构与数据资产
 
 ```text
 norak-lab-solar-forecast/
 ├── config/
-│   └── config.yaml                   # 场站经纬度、机型元数据与路径配置
+│   └── config.yaml                     # 全局配置：坐标、7台活跃机、气象白名单、CV折与评测分母
+├── src/norak_solar/                    # 轻量核心逻辑库（离线实验与线上推理 100% 共用）
+│   ├── config.py                       # 根目录识别、配置加载、UTF-8-SIG CSV 统一读写、中文字体
+│   ├── weather.py                      # 统一 15min 网格、pvlib 天文基准、-37.5m/-30m 气象升频对齐
+│   ├── capacity.py                     # 10× 电流修复、V_25C 限电识别、Channel A 因果硬件装机估计
+│   ├── features.py                     # F0/F1a/F2/F3 与 Clean23 特征注册表、Faiman 温度、POA 拟合
+│   ├── evaluation.py                   # 双口径可配置评测、四步物理后处理、日级 Bootstrap、4大基线
+│   └── modeling.py                     # 零泄漏时序早停重训引擎、M1/M2/M3 CV、OOF 置换重要性
+├── tests/                              # 17 项 pytest 回归测试：锁死因果防线、对齐精度与 CSV 往返
 ├── data/
-│   ├── raw/                          # 原始只读数据（按数据源分层归档）
-│   │   ├── inverters/                # 8 台逆变器原始 .csv.gz 文件
-│   │   ├── weather/                  # EC 历史气象观测原始 CSV
-│   │   └── sensor/                   # 场站环境传感器原始 CSV
-│   ├── interim/                      # 各数据源独立清洗与 15min 左对齐中间表 (.parquet)
-│   ├── processed/                    # 最终干净建模基表、日度通道 A 容量表与元数据 (.parquet / .json)
-│   └── external/                     # 预留外部数据（如未来第三方实时预报快照）
-├── docs/                             # 带编号阶段文档与可视化图表 (docs/figures/)
-├── notebooks/                        # 带编号阶段实验 Notebook（现阶段开发主线）
-└── pyproject.toml & uv.lock          # uv 虚拟环境与依赖锁文件
+│   ├── raw/                            # 原始只读数据（8 台逆变器 .csv.gz + 原 EC 观测 + 传感器）
+│   ├── external/                       # Open-Meteo ECMWF IFS 9km/0.25° 历史预报存档 (.csv)
+│   ├── interim/                        # 各气象源与传感器 15min 左对齐中间表 (.csv)
+│   └── processed/                      # 最终建模基表、日度硬件容量、基线 OOF (.csv) 与配置 JSON
+├── docs/                               # 7 阶段完整设计文档与可视化图表 (docs/figures/fig01~17)
+├── notebooks/                          # 7 阶段薄 Notebook（调用 src/norak_solar/，兼容 Colab）
+├── models/                             # 模型注册表预留目录 (model_24h / model_4h)
+└── pyproject.toml & uv.lock            # uv 虚拟环境与依赖锁文件
 ```
 
-## 快速开始（`uv` 本地环境）
+---
+
+## 4. 七阶段文档与实施进度总览
+
+建议新接触项目的同学按 **01 → 07** 顺序阅读文档与对应 Notebook：
+
+| 阶段 | 设计与分析文档 | 实验 Notebook | 当前状态与核心结论 |
+| :---: | :--- | :--- | :--- |
+| **01** | [01_station_data_overview.md](docs/01_station_data_overview.md) | [01_colab_setup.ipynb](notebooks/01_colab_setup.ipynb) | **已完成**：明确场站概况、15min 滚动双模型边界、多源数据含义字典；17 项回归测试全绿 |
+| **02** | [02_eda_analysis_report.md](docs/02_eda_analysis_report.md) | [02_comprehensive_eda.ipynb](notebooks/02_comprehensive_eda.ipynb) | **已完成**：完成断档审计、+45m 相位滞后诊断、传感器体检、电气变点与 10× Bug 溯源（`fig01~08`） |
+| **03** | [03_data_cleaning_and_preprocessing.md](docs/03_data_cleaning_and_preprocessing.md) | [03_data_cleaning_and_preprocessing.ipynb](notebooks/03_data_cleaning_and_preprocessing.ipynb) | **已完成**：完成 IFS 9km 升频对齐、Channel A 因果硬件装机与削顶解耦，导出全套 `.csv` 基表（`fig10~13`） |
+| **04** | [04_evaluation_and_baselines_plan.md](docs/04_evaluation_and_baselines_plan.md) | [04_evaluation_framework_and_baselines.ipynb](notebooks/04_evaluation_framework_and_baselines.ipynb) | **已完成**：在 IFS 9km Day-1 6 折 CV 上锁定 4 大基线（`B1=91.67%`、`B2=91.79%`、4h 交叉点 `105~135m`，`fig14~15`） |
+| **05** | [05_feature_engineering_plan.md](docs/05_feature_engineering_plan.md) | [05_feature_engineering_ablation.ipynb](notebooks/05_feature_engineering_ablation.ipynb) | **已完成**：完成 `F0→F3` 消融与剪枝，锁定 23 维 `Clean23`（白天 **`92.67%`** / 全天 **`94.88%`**，较 `B1` **`+0.93 pp`**，`fig16~17`） |
+| **06** | [06_24h_modeling_plan.md](docs/06_24h_modeling_plan.md) | `06_24h_modeling_architecture_benchmark.ipynb` | **设计定稿，待启动**：M1/M3/M2 架构对比、Day-0/Day-1 领域适配、LightGBM/CatBoost/XGBoost 横向对比 |
+| **07** | [07_4h_ultrashort_term_plan.md](docs/07_4h_ultrashort_term_plan.md) | `07_4h_ultrashort_term_forecasting.ipynb` | **设计定稿，待启动**：基于 24h OOF 的 4h 残差精修模型、`U0~U3` 对比、最终解封 36 天 Holdout 验收 |
+
+---
+
+## 5. 快速开始
+
+### 本地环境（`uv` + Python 3.12）
 
 ```bash
-# 1. 创建/同步 Python 3.12 虚拟环境
+# 1. 创建/同步虚拟环境
 uv sync --python 3.12
 
-# 2. 启动 Jupyter Lab（或直接在 IDE 中选择 .venv 作为 Notebook Kernel）
+# 2. 运行全部 17 项单元测试，验证环境、因果防线与 CSV 读写正常
+.venv/bin/pytest -v
+
+# 3. 启动 Jupyter Lab（或在 IDE 中直接选用 .venv 内核运行 notebooks/01~05）
 uv run jupyter lab
 ```
+
+### Google Colab 环境
+
+1. 将仓库放置在 Google Drive 根目录 `MyDrive/norak-lab-solar-forecast/`；
+2. 打开 [`notebooks/01_colab_setup.ipynb`](notebooks/01_colab_setup.ipynb) 并顺序执行：Notebook 会自动挂载 Drive、将 `src/` 加入 `sys.path` 并完成自检。

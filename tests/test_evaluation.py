@@ -1,0 +1,113 @@
+"""测试四步物理后处理夜间归零、双口径准确率与可配置分母、日级 Bootstrap 检验及 CV 划分。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from norak_solar.evaluation import (
+    compute_station_metrics,
+    evaluate_rolling_4h_buckets,
+    get_monthly_blocked_folds,
+    paired_daily_bootstrap,
+    postprocess_power,
+)
+
+
+def test_postprocess_night_zero_and_clipping():
+    """验证四步后处理：负值归零、限电削顶、1.15×铭牌硬上限以及夜间强制精确归零。"""
+    p = postprocess_power(
+        y_norm_pred=np.array([-0.1, 0.5, 0.8, 1.5, 0.4]),
+        c_eff_kw=np.array([20.0, 20.0, 20.0, 30.0, 20.0]),
+        p_clip_kw=np.array([34.5, 10.0, 10.0, 34.5, 34.5]),
+        rated_kw=np.array([30.0, 30.0, 30.0, 30.0, 30.0]),
+        solar_elevation=np.array([10.0, 20.0, 30.0, 45.0, -5.0]),
+    )
+    assert np.allclose(p, [0.0, 10.0, 10.0, 34.5, 0.0])
+    assert p[-1] == 0.0
+
+
+def test_dual_accuracy_and_configurable_denominator():
+    """验证白天/全天双口径准确率的解析关系（1/sqrt(2)）以及 rated_kw / effective_kw 分母切换。"""
+    # 2 个夜间精确归零点 + 2 个白天误差均为 +3 kW 的点 -> rmse_day=3.0, rmse_full=3/sqrt(2)
+    ts = pd.date_range("2026-06-01 00:00", periods=4, freq="15min")
+    df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "date": ts.normalize(),
+            "station_id": "停车场北-5号光伏",
+            "rated_kw": 30.0,
+            "c_eff_channel_a_kw": 10.0,
+            "p_clip_channel_a_kw": 34.5,
+            "solar_elevation": [-10.0, -5.0, 30.0, 40.0],
+            "active_power_kw": [0.0, 0.0, 5.0, 7.0],
+            "pred_kw": [0.0, 0.0, 8.0, 10.0],
+        }
+    )
+    m_rated = compute_station_metrics(df, denominator_mode="rated_kw")
+    m_eff = compute_station_metrics(df, denominator_mode="effective_kw")
+
+    assert m_rated["night_zero_pct"] == 100.0
+    assert np.isclose(m_rated["acc_day_pct"], (1.0 - 3.0 / 30.0) * 100.0)
+    assert np.isclose(m_rated["acc_full_pct"], (1.0 - (3.0 / np.sqrt(2.0)) / 30.0) * 100.0)
+    assert np.isclose(m_eff["acc_day_pct"], (1.0 - 3.0 / 10.0) * 100.0)
+
+
+def test_paired_daily_bootstrap_significance():
+    """验证按日配对 Bootstrap 能准确检出显著更优的模型，且同模型对比增量为 0。"""
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("2026-06-01", periods=30, freq="D")
+    rows = []
+    for d in dates:
+        for _ in range(10):
+            y = 15.0 + rng.normal(0, 1.0)
+            rows.append(
+                {
+                    "date": d,
+                    "station_id": "停车场南-3号光伏",
+                    "rated_kw": 30.0,
+                    "c_eff_channel_a_kw": 21.0,
+                    "p_clip_channel_a_kw": 34.5,
+                    "solar_elevation": 40.0,
+                    "active_power_kw": y,
+                    "pred_a": y + rng.normal(0, 3.0),
+                    "pred_b": y + rng.normal(0, 1.0),
+                }
+            )
+    df = pd.DataFrame(rows)
+    res = paired_daily_bootstrap(df, "pred_a", "pred_b", n_boot=300, seed=7)
+    assert res["is_significant"] is True
+    assert res["delta_acc_pp"] > 3.0
+
+    same = paired_daily_bootstrap(df, "pred_a", "pred_a", n_boot=100, seed=7)
+    assert np.isclose(same["delta_acc_pp"], 0.0)
+
+
+def test_monthly_blocked_folds_and_rolling_4h_buckets():
+    """验证按月留一阻塞 CV 的 ±3 天隔离带边界，以及 4h 滚动分桶评测结果随步长衰减。"""
+    dates = pd.date_range("2026-01-01", "2026-03-31", freq="D")
+    folds = get_monthly_blocked_folds(dates, embargo_days=3)
+    assert len(folds) == 3
+    feb = folds[1]
+    assert feb["val_start"] == pd.Timestamp("2026-02-01")
+    assert feb["embargo_start"] == pd.Timestamp("2026-01-29")
+    assert feb["embargo_end"] == pd.Timestamp("2026-03-03")
+
+    ts = pd.date_range("2026-06-01 10:00", periods=16, freq="15min")
+    rdf = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "date": ts.normalize(),
+            "station_id": "停车场南-3号光伏",
+            "rated_kw": 30.0,
+            "c_eff_channel_a_kw": 21.0,
+            "p_clip_channel_a_kw": 34.5,
+            "solar_elevation": 55.0,
+            "horizon_h": np.arange(1, 17),
+            "active_power_kw": 15.0,
+            "pred_kw": 15.0 + np.linspace(0.5, 2.0, 16),
+        }
+    )
+    b = evaluate_rolling_4h_buckets(rdf, "pred_kw", {"15min": [1, 1], "4h": [9, 16]})
+    assert len(b) == 2
+    assert b.loc[0, "equal_acc_day_pct"] > b.loc[1, "equal_acc_day_pct"]
