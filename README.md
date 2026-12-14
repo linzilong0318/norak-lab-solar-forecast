@@ -34,7 +34,7 @@ flowchart LR
     C --> D["阶段 04: 评测与基线<br/>6折跨季节 CV + 36天封存 Holdout<br/>建立 B0_24h / B1_24h / B0_4h 三大基线"]
     D --> E["阶段 05: 特征工程与消融<br/>F0 → F1 → F2 → F3 → 逆向剪枝<br/>锁定 23 维 Clean23 (仅需 4 个气象字段)"]
     E --> F["阶段 06: 24h 短期基座建模<br/>M3 + T3 混合增强 + LGB_rich 单模锁定<br/>白天 92.81% / 全站 93.47% + 严格 OOF"]
-    F --> G["阶段 07: 4h 超短期残差精修<br/>实时遥测 + 楼顶参考 + 16步分桶评测<br/>一次性解封 36天 Holdout 验收"]
+    F --> G["阶段 07: 4h 超短期精修与终验<br/>锁定 2 参数晴空缩放 U2 (15m 95.02%)<br/>36天 Holdout 解封验收全线达标"]
 ```
 
 ---
@@ -51,16 +51,17 @@ norak-lab-solar-forecast/
 │   ├── capacity.py                     # 按日因果 10× 电流修复、V_25C 限电识别、Channel A 硬件装机估计
 │   ├── features.py                     # F0/F1/F2/F3 与 Clean23 特征注册表、Faiman 温度代理特征
 │   ├── evaluation.py                   # 双口径可配置评测、四步物理后处理、日级 Bootstrap、3大基线
-│   └── modeling.py                     # 零泄漏早停重训引擎、M1/M2/M3、LGB/CB/XGB、T3 混合、模型注册表
-├── tests/                              # 20 项 pytest 回归测试：锁死因果防线、多算法、模型注册表与 CSV 往返
+│   ├── modeling.py                     # 零泄漏早停重训引擎、M1/M2/M3、LGB/CB/XGB、T3 混合、24h 注册表
+│   └── ultrashort.py                   # 连续 24h OOF、4h 因果残差特征、U2 晴空缩放指数衰减、U3 与 4h 注册表
+├── tests/                              # 22 项 pytest 回归测试：锁死因果防线、多算法、双模型注册表与 CSV 往返
 ├── data/
 │   ├── raw/                            # 原始只读数据（8 台逆变器 .csv.gz + 场站环境传感器 .csv）
 │   ├── external/                       # Open-Meteo ECMWF IFS 9km/0.25° 历史预报存档 (.csv)
 │   ├── interim/                        # 4 张完全解耦的纯单源 15min 对齐表（astro / weather_day1 / weather_day0 / inverters）
 │   └── processed/                      # 下游必用最终宽表、日度容量、严格 24h OOF 与实验产物
-├── docs/                               # 7 阶段完整设计文档与可视化图表 (docs/figures/fig01~20)
+├── docs/                               # 7 阶段完整设计文档与可视化图表 (docs/figures/fig01~24)
 ├── notebooks/                          # 7 阶段薄 Notebook（调用 src/norak_solar/，兼容 Colab）
-├── models/                             # 模型注册表目录 (models/registry/model_24h/ 已注册，model_4h/ 待第7阶段)
+├── models/                             # 模型注册表目录 (models/registry/{model_24h, model_4h}/ 均已注册验收)
 └── pyproject.toml & uv.lock            # uv 虚拟环境与依赖锁文件
 ```
 
@@ -72,13 +73,13 @@ norak-lab-solar-forecast/
 
 | 阶段 | 设计与分析文档 | 实验 Notebook | 当前状态与核心结论 |
 | :---: | :--- | :--- | :--- |
-| **01** | [01_station_data_overview.md](docs/01_station_data_overview.md) | [01_colab_setup.ipynb](notebooks/01_colab_setup.ipynb) | **已完成**：明确场站概况、统一代号与指标总字典（`B*/F*/M*/T*/U*`）、多源数据字典；20 项回归测试全绿 |
+| **01** | [01_station_data_overview.md](docs/01_station_data_overview.md) | [01_colab_setup.ipynb](notebooks/01_colab_setup.ipynb) | **已完成**：明确场站概况、统一代号与指标总字典（`B*/F*/M*/T*/U*`）、多源数据字典；22 项回归测试全绿 |
 | **02** | [02_eda_analysis_report.md](docs/02_eda_analysis_report.md) | [02_comprehensive_eda.ipynb](notebooks/02_comprehensive_eda.ipynb) | **已完成**：完成断档审计、+45m 相位滞后诊断、传感器体检、电气变点与 10× Bug 溯源（`fig01~08`） |
 | **03** | [03_data_cleaning_and_preprocessing.md](docs/03_data_cleaning_and_preprocessing.md) | [03_data_cleaning_and_preprocessing.ipynb](notebooks/03_data_cleaning_and_preprocessing.ipynb) | **已完成**：IFS 9km 升频对齐、Channel A 因果装机与削顶解耦，按 `interim/` 单源去耦合 + `processed/` 最终宽表落盘（`fig10~13`） |
 | **04** | [04_evaluation_and_baselines_plan.md](docs/04_evaluation_and_baselines_plan.md) | [04_evaluation_framework_and_baselines.ipynb](notebooks/04_evaluation_framework_and_baselines.ipynb) | **已完成**：在 IFS 9km Day-1 6 折 CV 上锁定 3 大基线（`B0=87.84%`、`B1=91.67%`、4h 交叉点 `105~135m`，`fig14~15`） |
 | **05** | [05_feature_engineering_plan.md](docs/05_feature_engineering_plan.md) | [05_feature_engineering_ablation.ipynb](notebooks/05_feature_engineering_ablation.ipynb) | **已完成**：完成 `F0→F3` 消融与剪枝，锁定 23 维 `Clean23`（白天 **`92.67%`** / 全天 **`94.88%`**，较 `B1` **`+0.93 pp`**，`fig16~17`） |
 | **06** | [06_24h_modeling_plan.md](docs/06_24h_modeling_plan.md) | [06_24h_modeling_architecture_benchmark.ipynb](notebooks/06_24h_modeling_architecture_benchmark.ipynb) | **已完成**：锁定 **`M3 + T3 (Day-0/Day-1 1:1 混合) + LightGBM (LGB_rich)`** 单模（白天 **`92.81%`** / 全天 **`94.98%`** / 全站 540kW **`93.47%`**，较 `B1` **`+1.08 pp`**、RMSE 技巧分 **`7.97%`**，`fig18~20`），已产出严格 OOF 与 `models/registry/model_24h/` |
-| **07** | [07_4h_ultrashort_term_plan.md](docs/07_4h_ultrashort_term_plan.md) | `07_4h_ultrashort_term_forecasting.ipynb` | **设计定稿，待启动**：基于 24h OOF 的 4h 残差精修模型、`U0~U3` 对比、最终解封 36 天 Holdout 验收 |
+| **07** | [07_4h_ultrashort_term_plan.md](docs/07_4h_ultrashort_term_plan.md) | [07_4h_ultrashort_term_forecasting.ipynb](notebooks/07_4h_ultrashort_term_forecasting.ipynb) | **已完成（全工程验收结项）**：锁定 2 参数晴空缩放 **`U2`**（`15m 95.02%` / `1h 94.25%` / `all_4h 93.42%`，显著击败 `U1` 与 `U3`），已注册 `models/registry/model_4h/`；**36 天 Holdout 盲测验收**：24h 白天 **`93.92%`**（480kW `94.20%`，RMSE 技巧分 `9.74%`），4h `15m` 白天 **`95.94%`** / 全天 **`97.41%`**（`fig21~24`） |
 
 ---
 
@@ -90,7 +91,7 @@ norak-lab-solar-forecast/
 # 1. 创建/同步虚拟环境
 uv sync --python 3.12
 
-# 2. 运行全部 20 项单元测试，验证环境、因果防线、多算法与模型注册表正常
+# 2. 运行全部 22 项单元测试，验证环境、因果防线、多算法与双模型注册表正常
 .venv/bin/pytest -v
 
 # 3. 启动 Jupyter Lab（或在 IDE 中直接选用 .venv 内核运行 notebooks/01~06）
