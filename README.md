@@ -16,9 +16,11 @@
 - **核心评测口径（全部基于映射回真实功率 kW 后计算）**：
   $$\text{Accuracy} = \left(1 - \frac{\text{RMSE}}{P_{\text{denom}}}\right) \times 100\%$$
   分母 $P_{\text{denom}}$ 在 [`config/config.yaml`](config/config.yaml) 中可配置（默认铭牌容量 `rated_kw`），强制同时汇报 **全天准确率（含夜间精确归零）** 与 **白天准确率（`solar_elevation > 0°`）**。
-- **常用模型代号速查**（完整说明见 [`docs/01_station_data_overview.md`](docs/01_station_data_overview.md) §2.2–2.3）：
+- **常用代号速查**（完整总字典见 [`docs/01_station_data_overview.md`](docs/01_station_data_overview.md) §2.2–2.3）：
   - **固定基线**：`B0_24h`（24h 昨日持续法）、`B1_24h`（24h 零参数水平物理基线）、`B0_4h`（4h 实测持续法）；
+  - **24h 特征组**：`F0`（核心气象+天文）、`F1`（水平物理派生+辅助气象）、`F2`（气象预报前后文）、`F3`（静态属性+季节）、`Clean23`（锁定 23 维）；
   - **24h 共享架构**：`M3`（全厂 7 机全局共享 1 个模型）、`M1`（7 台单机各自独立 7 个模型）、`M2a / M2b`（按区域/机型分组 2 / 4 个模型）；
+  - **24h 训练气象源**：`T1`（纯 Day-0 近实况）、`T2`（纯 Day-1 预报）、`T3`（Day-0/Day-1 1:1 混合增强，`T3b/T3c` 为降权对照）；
   - **4h 超短期方案**：`U0 ~ U3`（持续法 / 24h 直出 / 指数衰减残差 / LightGBM 步长条件残差）。
 
 ---
@@ -30,7 +32,7 @@ flowchart LR
     A["多源原始数据<br/>8台逆变器 .csv.gz<br/>ECMWF IFS 9km 存档 .csv<br/>场站环境传感器 .csv"] --> B["阶段 02: 深度 EDA<br/>断档/相位滞后/电气变点/10x Bug 溯源"]
     B --> C["阶段 03: 清洗与标准化<br/>-37.5m kt 升频 + Channel A 硬件装机<br/>导出去耦合 interim 与 Day-1/Day-0 宽表"]
     C --> D["阶段 04: 评测与基线<br/>6折跨季节 CV + 36天封存 Holdout<br/>建立 B0_24h / B1_24h / B0_4h 三大基线"]
-    D --> E["阶段 05: 特征工程与消融<br/>F0 → F1a → F2 → F3 → 逆向剪枝<br/>锁定 23 维 Clean23 (仅需 4 个气象字段)"]
+    D --> E["阶段 05: 特征工程与消融<br/>F0 → F1 → F2 → F3 → 逆向剪枝<br/>锁定 23 维 Clean23 (仅需 4 个气象字段)"]
     E --> F["阶段 06: 24h 短期基座建模<br/>M3 + T3 混合增强 + LGB_rich 单模锁定<br/>白天 92.81% / 全站 93.47% + 严格 OOF"]
     F --> G["阶段 07: 4h 超短期残差精修<br/>实时遥测 + 楼顶参考 + 16步分桶评测<br/>一次性解封 36天 Holdout 验收"]
 ```
@@ -47,7 +49,7 @@ norak-lab-solar-forecast/
 │   ├── config.py                       # 根目录识别、配置加载、UTF-8-SIG CSV 统一读写、中文字体
 │   ├── weather.py                      # 统一 15min 网格、pvlib 天文基准、-37.5m/-30m 气象升频对齐
 │   ├── capacity.py                     # 按日因果 10× 电流修复、V_25C 限电识别、Channel A 硬件装机估计
-│   ├── features.py                     # F0/F1a/F2/F3 与 Clean23 特征注册表、Faiman 温度代理特征
+│   ├── features.py                     # F0/F1/F2/F3 与 Clean23 特征注册表、Faiman 温度代理特征
 │   ├── evaluation.py                   # 双口径可配置评测、四步物理后处理、日级 Bootstrap、3大基线
 │   └── modeling.py                     # 零泄漏早停重训引擎、M1/M2/M3、LGB/CB/XGB、T3 混合、模型注册表
 ├── tests/                              # 20 项 pytest 回归测试：锁死因果防线、多算法、模型注册表与 CSV 往返
@@ -70,7 +72,7 @@ norak-lab-solar-forecast/
 
 | 阶段 | 设计与分析文档 | 实验 Notebook | 当前状态与核心结论 |
 | :---: | :--- | :--- | :--- |
-| **01** | [01_station_data_overview.md](docs/01_station_data_overview.md) | [01_colab_setup.ipynb](notebooks/01_colab_setup.ipynb) | **已完成**：明确场站概况、模型代号与指标字典、多源数据字典；18 项回归测试全绿 |
+| **01** | [01_station_data_overview.md](docs/01_station_data_overview.md) | [01_colab_setup.ipynb](notebooks/01_colab_setup.ipynb) | **已完成**：明确场站概况、统一代号与指标总字典（`B*/F*/M*/T*/U*`）、多源数据字典；20 项回归测试全绿 |
 | **02** | [02_eda_analysis_report.md](docs/02_eda_analysis_report.md) | [02_comprehensive_eda.ipynb](notebooks/02_comprehensive_eda.ipynb) | **已完成**：完成断档审计、+45m 相位滞后诊断、传感器体检、电气变点与 10× Bug 溯源（`fig01~08`） |
 | **03** | [03_data_cleaning_and_preprocessing.md](docs/03_data_cleaning_and_preprocessing.md) | [03_data_cleaning_and_preprocessing.ipynb](notebooks/03_data_cleaning_and_preprocessing.ipynb) | **已完成**：IFS 9km 升频对齐、Channel A 因果装机与削顶解耦，按 `interim/` 单源去耦合 + `processed/` 最终宽表落盘（`fig10~13`） |
 | **04** | [04_evaluation_and_baselines_plan.md](docs/04_evaluation_and_baselines_plan.md) | [04_evaluation_framework_and_baselines.ipynb](notebooks/04_evaluation_framework_and_baselines.ipynb) | **已完成**：在 IFS 9km Day-1 6 折 CV 上锁定 3 大基线（`B0=87.84%`、`B1=91.67%`、4h 交叉点 `105~135m`，`fig14~15`） |

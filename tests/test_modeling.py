@@ -83,7 +83,7 @@ def test_run_24h_cv_m1_and_m3_smoke_and_night_zero():
             val_end=pd.Timestamp("2026-06-15"),
         ),
     ]
-    feats = get_feature_list(["F0", "F1a"], include_station_id=True)
+    feats = get_feature_list(["F0", "F1"], include_station_id=True)
     for arch in ("M3", "M1"):
         res = run_24h_cv(
             panel,
@@ -162,7 +162,7 @@ def test_m2a_m2b_and_t3_mixed_split_zero_day_leak():
             val_end=pd.Timestamp("2026-06-15"),
         )
     ]
-    feats = get_feature_list(["F0", "F1a"], include_station_id=True)
+    feats = get_feature_list(["F0", "F1"], include_station_id=True)
     for arch in ("M2a", "M2b"):
         res = run_24h_cv(
             mixed,
@@ -193,7 +193,7 @@ def test_multibackend_cv_blend_and_registry_roundtrip(tmp_path):
             val_end=pd.Timestamp("2026-06-15"),
         )
     ]
-    feats = get_feature_list(["F0", "F1a"], include_station_id=True)
+    feats = get_feature_list(["F0", "F1"], include_station_id=True)
 
     res_lgb = run_24h_cv(
         panel,

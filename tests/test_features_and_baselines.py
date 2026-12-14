@@ -28,8 +28,9 @@ def test_faiman_cell_temp_never_below_ambient():
 
 
 def test_feature_registry_and_clean23_consistency():
-    """验证特征注册表（F0/F1a/F2/F3）不含已剔除的斜面 POA 字段，且 Clean23 为 23 维纯净子集。"""
-    full_27 = get_feature_list(["F0", "F1a", "F2", "F3"], include_station_id=True)
+    """验证特征注册表（F0/F1/F2/F3）不含已剔除的斜面 POA 字段，且 Clean23 为 23 维纯净子集。"""
+    full_27 = get_feature_list(["F0", "F1", "F2", "F3"], include_station_id=True)
+    assert full_27 == get_feature_list(["F0", "F1a", "F2", "F3"], include_station_id=True)
     assert len(full_27) == 27
     assert len(CLEAN23_COLS) == 23
     assert set(CLEAN23_COLS).issubset(set(full_27))

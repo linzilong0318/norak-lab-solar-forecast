@@ -1,4 +1,4 @@
-"""24h 光伏预测特征工程注册表（F0 / F1a / F2 / F3 与锁定 23 维 Clean23）。
+"""24h 光伏预测特征工程注册表（F0 / F1 / F2 / F3 与锁定 23 维 Clean23）。
 
 本模块严格遵守商业版 EC HRES 字段白名单与精简原则：
 1. 云量仅使用总云量 ``tcc``（不使用 ``lcc / mcc / hcc``），严禁依赖商业接口不提供的 ``direct / diffuse``。
@@ -29,8 +29,8 @@ F0_BASE_COLS = [
     "cs_ghi",           # Ineichen 晴空水平面总辐照理论上限 (W/m²)
 ]
 
-# F1a：水平面光伏物理派生特征 + 辅助气象要素（6 维）
-F1A_PHYSICS_COLS = [
+# F1：水平面光伏物理派生特征 + 辅助气象要素（6 维）
+F1_PHYSICS_COLS = [
     "kt_ec",             # 预报晴空指数 = ssrd_kt / cs_ghi，衡量云层透光率 [0, 1.25]
     "t_cell_faiman",     # Faiman 模型估算的组件电池温度代理特征 (°C)
     "eff_ghi_temp_adj",  # 温度折减等效水平面辐照交互特征 = ssrd_kt * [1 - 0.004 * (T_cell - 25)]
@@ -38,6 +38,7 @@ F1A_PHYSICS_COLS = [
     "sp_kpa",            # 地面气压 (kPa)（阶段 05 剪枝中被剔除）
     "tp_lin",            # 降水量 (mm/h)（阶段 05 剪枝中被剔除）
 ]
+F1A_PHYSICS_COLS = F1_PHYSICS_COLS  # 向下兼容旧 Notebook 引用
 
 # F2：纯气象预报时间上下文特征（9 维，严禁触碰目标功率，仅在预报序列内部做对称滑窗）
 F2_CONTEXT_COLS = [
@@ -113,7 +114,7 @@ def add_24h_static_and_context_features(
     df: pd.DataFrame,
     microclimate_bias_c: float = 2.08,
 ) -> pd.DataFrame:
-    """为 24h 模型主面板构造 F1a 水平面物理特征、F2 预报上下文特征及 F3 静态/季节特征。
+    """为 24h 模型主面板构造 F1 水平面物理特征、F2 预报上下文特征及 F3 静态/季节特征。
 
     无泄漏说明：
     - F2 中的前后滑窗与爬坡特征仅对气象预报序列（``ssrd_kt, kt_ec, tcc``）计算，**绝不触碰目标功率**。
@@ -122,7 +123,7 @@ def add_24h_static_and_context_features(
     """
     out = df.copy()
 
-    # F1a：基于水平面总辐照构造 Faiman 电池温度代理特征及温度折减交互特征
+    # F1：基于水平面总辐照构造 Faiman 电池温度代理特征及温度折减交互特征
     tc_ghi = compute_faiman_cell_temp(
         out["ssrd_kt"].to_numpy(dtype="float64"),
         out["t2m_c"].to_numpy(dtype="float64"),
@@ -176,10 +177,11 @@ def get_feature_list(
     stages: list[str],
     include_station_id: bool = True,
 ) -> list[str]:
-    """按阶段标签组合（如 ``['F0', 'F1a', 'F2', 'F3']``）组装有序、去重的特征列名列表。"""
+    """按阶段标签组合（如 ``['F0', 'F1', 'F2', 'F3']``）组装有序、去重的特征列名列表。"""
     stage_map = {
         "F0": F0_BASE_COLS,
-        "F1a": F1A_PHYSICS_COLS,
+        "F1": F1_PHYSICS_COLS,
+        "F1a": F1_PHYSICS_COLS,  # 向下兼容旧命名
         "F2": F2_CONTEXT_COLS,
         "F3": F3_STATIC_INTERACTION_COLS,
     }
