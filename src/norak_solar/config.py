@@ -47,7 +47,6 @@ def resolve_paths(cfg: dict[str, Any], project_root: Path) -> dict[str, Path]:
         "root": project_root,
         "raw_dir": project_root / data_cfg["raw_dir"],
         "raw_inverters_dir": project_root / data_cfg["raw_inverters_dir"],
-        "raw_weather_path": project_root / data_cfg["raw_weather_path"],
         "raw_sensor_path": project_root / data_cfg["raw_sensor_path"],
         "interim_dir": project_root / data_cfg["interim_dir"],
         "processed_dir": project_root / data_cfg["processed_dir"],
@@ -76,10 +75,7 @@ def write_table(df: pd.DataFrame, path: Path, index: bool = False) -> Path:
     """统一保存数据表为 UTF-8 with BOM (.csv)，确保 Excel 与 IDE 直接打开中文无乱码。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix.lower() == ".parquet":
-        df.to_parquet(path, index=index)
-    else:
-        df.to_csv(path, encoding="utf-8-sig", index=index)
+    df.to_csv(path, encoding="utf-8-sig", index=index)
     return path
 
 
@@ -88,18 +84,15 @@ def read_table(
     index_col: str | None = None,
     parse_dates: list[str] | None = None,
 ) -> pd.DataFrame:
-    """统一读取项目数据表（主格式 .csv，兼容 .parquet），自动还原常见时间列类型。
+    """统一读取项目 CSV 数据表（UTF-8-SIG），并自动还原常见时间列类型。
 
     参数说明：
-        path: 文件路径（支持 .csv / .parquet）。
+        path: CSV 文件路径。
         index_col: 若不为 None，则将该列设为索引（若为时间列会自动转为 DatetimeIndex）。
         parse_dates: 显式指定需解析为 datetime64[ns] 的列名；默认自动检测 timestamp / date 等常见时间列。
     """
     path = Path(path)
-    if path.suffix.lower() == ".parquet":
-        df = pd.read_parquet(path)
-    else:
-        df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
 
     # 自动将标准时间列由字符串还原为 datetime64[ns]
     default_time_cols = ("timestamp", "date", "issue_time", "obs_time", "target_time")

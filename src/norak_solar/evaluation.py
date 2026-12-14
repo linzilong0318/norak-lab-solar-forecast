@@ -1,4 +1,4 @@
-"""统一评测指标、交叉验证划分、四步物理后处理、统计显著性检验与四大基线实现模块。
+"""统一评测指标、交叉验证划分、四步物理后处理、统计显著性检验与三大固定基线实现模块。
 
 核心口径约定：
 1. **双口径准确率**：始终同时输出全天准确率（含夜间）与白天准确率（``solar_elevation > 0°``），
@@ -486,13 +486,19 @@ def build_rolling_4h_eval_frame(
     sub = panel_df[(panel_df["date"] >= pad_start) & (panel_df["date"] <= v_end)].copy()
     sub = sub.sort_values(["station_id", "timestamp"]).reset_index(drop=True)
 
-    # 仅在有效、未限电、太阳高度角充足的时刻提取实时晴空出力比 kt_obs_rt
+    # 仅使用 <= obs_time 瞬时可得的因果状态判断实时观测是否可用
+    # （严禁依赖整日事后统计列 is_abnormal_zero_day / is_site_outage，杜绝日内前瞻）
     obs_usable = (
-        sub["is_valid_train"]
+        sub["active_power_kw"].notna()
+        & (sub["active_power_kw"] > 0.05)
         & (~sub["is_night"])
         & (sub["solar_elevation"] >= 5.0)
         & (sub["cs_ghi"] >= 50.0)
+        & (sub["power_norm"].fillna(0.0) <= 1.8)
     )
+    for flag_col in ("is_raw_missing", "is_fault_status", "is_curtailed_point", "is_rooftop_gateway_outage"):
+        if flag_col in sub.columns:
+            obs_usable = obs_usable & (~sub[flag_col].fillna(False))
     sub["kt_obs_rt"] = np.where(
         obs_usable,
         np.clip(sub["power_norm"] / (sub["cs_ghi"] / 1000.0), 0.0, 1.25),

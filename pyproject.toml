@@ -20,6 +20,8 @@ dependencies = [
     "jupyter>=1.0.0",
     "nbconvert>=7.16.0",
     "nbformat>=5.10.0",
+    "catboost>=1.2.10",
+    "xgboost>=3.2.0",
 ]
 
 [dependency-groups]

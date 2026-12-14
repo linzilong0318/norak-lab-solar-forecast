@@ -1,4 +1,4 @@
-"""测试 Faiman 组件温度、折内等效 POA 倾角/方位角反演、F2 上下文构造与 4h 滚动因果防线。"""
+"""测试 Faiman 温度代理特征、F2 上下文构造、Clean23 注册表以及 4h 滚动严格因果防线。"""
 
 from __future__ import annotations
 
@@ -7,18 +7,16 @@ import pandas as pd
 
 from norak_solar.evaluation import build_rolling_4h_eval_frame
 from norak_solar.features import (
+    CLEAN23_COLS,
     add_24h_static_and_context_features,
-    add_poa_and_b2_columns,
-    compute_erbs_decomposition,
     compute_faiman_cell_temp,
-    compute_poa_for_orientation,
-    fit_effective_orientations,
+    get_feature_list,
 )
 from norak_solar.weather import build_master_grid, compute_astro_table
 
 
 def test_faiman_cell_temp_never_below_ambient():
-    """验证 Faiman 估算的电池温度永远不低于（环境气温 + 微气候常偏），且强光低风下显著升温。"""
+    """验证 Faiman 估算的电池温度代理特征永远不低于（环境气温 + 微气候常偏），且强光低风下显著升温。"""
     tc = compute_faiman_cell_temp(
         irradiance_wm2=np.array([0.0, 50.0, 800.0]),
         t2m_c=np.array([10.0, 10.0, 30.0]),
@@ -29,55 +27,19 @@ def test_faiman_cell_temp_never_below_ambient():
     assert tc[2] > 50.0  # 强日照 + 低风速下组件温度应远高于气温
 
 
-def test_fit_effective_orientations_recovers_true_tilt_and_azimuth():
-    """验证折内朝向拟合算法能从冬夏两季合成晴空功率中准确反演出真实倾角、方位角与比例系数。"""
-    # 选用冬夏两季太阳高度差异大的窗口，确保倾角与方位角高度可辨识
-    g1 = build_master_grid("2026-01-10 00:00:00", "2026-01-20 23:45:00")
-    g2 = build_master_grid("2026-06-10 00:00:00", "2026-06-20 23:45:00")
-    grid = g1.union(g2)
-    astro = compute_astro_table(grid, latitude=31.024458, longitude=121.154053)
-
-    df = astro.reset_index()
-    df["station_id"] = "test_inv"
-    df["is_night"] = df["solar_elevation"] <= 0.0
-    df["is_valid_train"] = True
-    df["ssrd_kt"] = np.where(df["is_night"], 0.0, df["cs_ghi"] * 0.95)
-    df["kt_ec"] = np.where(df["is_night"], 0.0, 0.95)
-    df["tcc"] = 0.05
-    df["t2m_c"] = 20.0
-    df["ws10m"] = 3.0
-
-    erbs = compute_erbs_decomposition(df)
-    for c in erbs.columns:
-        df[c] = erbs[c].values
-
-    # 设定真值：倾角 24°、方位角 162°（南偏东 18°）、比例系数 0.95
-    true_tilt, true_azim, true_k = 24.0, 162.0, 0.95
-    poa, _ = compute_poa_for_orientation(
-        df["ssrd_kt"].values,
-        df["dni_erbs"].values,
-        df["dhi_erbs"].values,
-        df["dni_extra"].values,
-        df["solar_zenith"].values,
-        df["solar_azimuth"].values,
-        tilt_deg=true_tilt,
-        azimuth_deg=true_azim,
-    )
-    tc = compute_faiman_cell_temp(poa, df["t2m_c"].values, df["ws10m"].values)
-    df["power_norm"] = np.where(df["is_night"], 0.0, true_k * (poa / 1000.0) * (1.0 - 0.004 * (tc - 25.0)))
-
-    ori = fit_effective_orientations(df)
-    rec = ori["test_inv"]
-    assert abs(rec["tilt_deg"] - true_tilt) < 1.5
-    assert abs(rec["azimuth_deg"] - true_azim) < 2.0
-    assert abs(rec["scale_k"] - true_k) < 0.02
-
-    out = add_poa_and_b2_columns(df, ori)
-    assert {"poa_est", "cos_aoi_est", "eff_poa_temp_adj", "y_norm_b2_physics"}.issubset(out.columns)
+def test_feature_registry_and_clean23_consistency():
+    """验证特征注册表（F0/F1a/F2/F3）不含已剔除的斜面 POA 字段，且 Clean23 为 23 维纯净子集。"""
+    full_27 = get_feature_list(["F0", "F1a", "F2", "F3"], include_station_id=True)
+    assert len(full_27) == 27
+    assert len(CLEAN23_COLS) == 23
+    assert set(CLEAN23_COLS).issubset(set(full_27))
+    assert set(full_27) - set(CLEAN23_COLS) == {"rh", "sp_kpa", "tp_lin", "is_afternoon"}
+    for removed in ("poa_est", "cos_aoi_est", "eff_poa_temp_adj", "lcc", "mcc", "hcc"):
+        assert removed not in full_27
 
 
-def test_rolling_4h_eval_strictly_uses_completed_obs_t0_minus_15m():
-    """验证 4h 滚动评测严格遵守 t_obs = t0 - 15min 因果契约，篡改 t0 当期真实功率绝不影响 h=1 预测。"""
+def test_rolling_4h_eval_strictly_uses_completed_obs_t0_minus_15m_without_intraday_peek():
+    """验证 4h 滚动评测严格遵守 t_obs = t0 - 15min 因果契约，且不依赖整日事后标志。"""
     grid = build_master_grid("2026-06-01 00:00:00", "2026-06-03 23:45:00")
     astro = compute_astro_table(grid, latitude=31.024458, longitude=121.154053)
     panel = astro.reset_index()
@@ -96,6 +58,12 @@ def test_rolling_4h_eval_strictly_uses_completed_obs_t0_minus_15m():
     panel["p_clip_channel_a_kw"] = 34.5
     panel["active_power_kw"] = np.where(panel["is_night"], 0.0, 21.0 * panel["cs_ghi"] * 0.7 / 1000.0)
     panel["power_norm"] = panel["active_power_kw"] / 21.0
+    panel["is_raw_missing"] = False
+    panel["is_fault_status"] = False
+    panel["is_curtailed_point"] = False
+    panel["is_rooftop_gateway_outage"] = False
+    panel["is_abnormal_zero_day"] = False
+    panel["is_site_outage"] = False
     panel["is_valid_train"] = True
     panel["is_valid_eval_net"] = True
 
@@ -114,11 +82,14 @@ def test_rolling_4h_eval_strictly_uses_completed_obs_t0_minus_15m():
     assert ((r1["issue_time"] - r1["obs_time"]) == pd.Timedelta(minutes=15)).all()
     assert ((r1["timestamp"] - r1["obs_time"]) == pd.to_timedelta(r1["horizon_h"] * 15, unit="min")).all()
 
-    # 篡改 12:00 自身实测功率：在 12:00 整触发的对 12:00 (h=1) 的预测必须丝毫不变
+    # 1) 篡改 12:00 自身实测功率：在 12:00 整触发的对 12:00 (h=1) 的预测必须丝毫不变
     panel_mut = panel.copy()
     target_ts = pd.Timestamp("2026-06-02 12:00:00")
     panel_mut.loc[panel_mut["timestamp"] == target_ts, "active_power_kw"] = 29.5
     panel_mut.loc[panel_mut["timestamp"] == target_ts, "power_norm"] = 29.5 / 21.0
+    # 2) 篡改整日事后标记 is_abnormal_zero_day / is_valid_train：不得影响日内瞬时可用判断 obs_valid_t0
+    panel_mut.loc[panel_mut["date"] == pd.Timestamp("2026-06-02"), "is_abnormal_zero_day"] = True
+    panel_mut.loc[panel_mut["date"] == pd.Timestamp("2026-06-02"), "is_valid_train"] = False
 
     r2 = build_rolling_4h_eval_frame(panel_mut, daily_cap, "2026-06-02", "2026-06-02", horizon_steps=16)
     p1 = r1.loc[(r1["issue_time"] == target_ts) & (r1["horizon_h"] == 1), "pred_b0_4h"].iloc[0]

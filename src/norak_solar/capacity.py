@@ -26,32 +26,33 @@ DEFAULT_PARKING_PRIOR_KW = 21.0
 
 def fix_rooftop_10x_current_bug(
     pv_i: pd.DataFrame,
-    threshold_a: float = 35.0,
+    threshold_a: float = 25.0,
 ) -> tuple[pd.DataFrame, dict[str, Any] | None]:
-    """物理守卫自动修复楼顶 24 路 PV 电流 10× 采集倍率 Bug。
+    """严格按日因果的物理守卫：自动修复楼顶 24 路 PV 电流 10× 采集倍率 Bug。
 
-    晶硅光伏单路组串满发电流物理上为 15~18 A，不可能超过 35 A。
-    一旦检测到单串电流 > threshold_a 的连续故障窗（如楼顶-2/3号 2026-04-23~06-12），
-    将该故障窗内全部 24 路电流统一除以 10 还原。
+    晶硅光伏单路组串满发电流物理上不超过 20 A（全站历史正常峰值 18.5 A），
+    而 10× 故障期间即便阴雨天单日峰值也达 27~33 A。
+    按自然日独立判定（零跨日前瞻，离线与线上日度更新 100% 一致）：
+    凡当日任意组串电流超过 ``threshold_a``，即将当日全部 24 路电流统一除以 10 还原。
     """
     pv_fixed = pv_i.copy()
     row_max_i = pv_fixed.max(axis=1)
-    bug_rows = row_max_i > threshold_a
-    n_bug = int(bug_rows.sum())
-    if n_bug == 0:
+    day_max_i = row_max_i.groupby(pv_fixed.index.normalize()).transform("max")
+    in_bug_day = day_max_i > threshold_a
+    n_trigger_rows = int((row_max_i > threshold_a).sum())
+    if not bool(in_bug_day.any()):
         return pv_fixed, None
 
-    bug_start = pv_fixed.index[bug_rows].min()
-    bug_end = pv_fixed.index[bug_rows].max()
-    in_win = (pv_fixed.index >= bug_start) & (pv_fixed.index <= bug_end)
-    max_before = float(row_max_i.loc[in_win].max())
-    pv_fixed.loc[in_win] = pv_fixed.loc[in_win] / 10.0
-    max_after = float(pv_fixed.loc[in_win].max().max())
+    bug_days = pd.DatetimeIndex(pv_fixed.index[in_bug_day].normalize().unique()).sort_values()
+    max_before = float(row_max_i.loc[in_bug_day].max())
+    pv_fixed.loc[in_bug_day] = pv_fixed.loc[in_bug_day] / 10.0
+    max_after = float(pv_fixed.loc[in_bug_day].max().max())
     audit = {
-        "bug_start": str(bug_start),
-        "bug_end": str(bug_end),
-        "trigger_rows_gt_35a": n_bug,
-        "window_total_rows": int(in_win.sum()),
+        "bug_start_date": str(bug_days.min().date()),
+        "bug_end_date": str(bug_days.max().date()),
+        "affected_days": int(len(bug_days)),
+        "trigger_rows_gt_threshold": n_trigger_rows,
+        "window_total_rows": int(in_bug_day.sum()),
         "max_pv_i_before_a": round(max_before, 2),
         "max_pv_i_after_a": round(max_after, 2),
     }
@@ -104,23 +105,21 @@ def load_and_clean_inverters(
                 pd.to_numeric(df["有功功率(W)"], errors="coerce") / 1000.0
             ).clip(lower=0.0)
 
-        # 3) 解析逆变器运行状态（楼顶-3 无状态列，以有功功率 > 0.05 kW 判定运行）
+        # 3) 解析逆变器运行状态（楼顶-3 无状态列，默认非故障）
         status_col = "运行状态" if "运行状态" in df.columns else ("逆变器状态" if "逆变器状态" in df.columns else None)
         if status_col is not None:
             st_str = df[status_col].astype(str).str.strip()
             df["is_fault_raw"] = st_str.isin(FAULT_CODES).astype("float32")
-            df["is_normal_raw"] = (st_str == "运行").astype("float32")
         else:
             df["is_fault_raw"] = np.float32(0.0)
-            df["is_normal_raw"] = (df["active_power_kw"] > 0.05).astype("float32")
 
         # 4) 分机型提取通道 A 底层直流遥测
         is_rooftop = area_group == "楼顶"
         if is_rooftop:
-            # 楼顶机型：先修复 10× 电流 Bug，再计算日正午等效满流组串数 eff_string_eq
+            # 楼顶机型：先按日因果修复 10× 电流 Bug，再计算日正午等效满流组串数 eff_string_eq
             pv_i_cols = [c for c in df.columns if c.startswith("PV") and "电流" in c]
             pv_i = df[pv_i_cols].apply(pd.to_numeric, errors="coerce")
-            pv_i, bug_rec = fix_rooftop_10x_current_bug(pv_i, threshold_a=35.0)
+            pv_i, bug_rec = fix_rooftop_10x_current_bug(pv_i, threshold_a=25.0)
             if bug_rec is not None:
                 bug_audit_records.append({"station_id": station_name, **bug_rec})
 
@@ -196,7 +195,6 @@ def load_and_clean_inverters(
             "mppt1_kw",
             "mppt2_kw",
             "is_fault_raw",
-            "is_normal_raw",
         ]
         res = df[agg_cols].resample("15min", label="left", closed="left").mean()
         res["n_raw_samples"] = (
@@ -362,7 +360,6 @@ def estimate_channel_a_capacity(
             "station_id",
             "date",
             "active_power_kw",
-            "pv_input_power_kw",
             "ssrd_kt_cal",
             "pv1_i",
             "pv2_i",
@@ -371,7 +368,6 @@ def estimate_channel_a_capacity(
         ],
     ].copy()
     nc["c_ac_inst"] = nc["active_power_kw"] / (nc["ssrd_kt_cal"] / 1000.0)
-    nc["c_dc_inst"] = nc["pv_input_power_kw"] / (nc["ssrd_kt_cal"] / 1000.0)
     nc["i1_norm"] = nc["pv1_i"] / (nc["ssrd_kt_cal"] / 1000.0)
     nc["i2_norm"] = nc["pv2_i"] / (nc["ssrd_kt_cal"] / 1000.0)
     # MPPT1 电流占比 I1/(I1+I2) 完全不依赖辐照度，是极稳健的硬件接线拓扑指纹
@@ -386,7 +382,6 @@ def estimate_channel_a_capacity(
         .agg(
             n_nc_obs=("c_ac_inst", "size"),
             c_ac_day_obs=("c_ac_inst", "median"),
-            c_dc_day_obs=("c_dc_inst", "median"),
             i1_norm_day=("i1_norm", "median"),
             i2_norm_day=("i2_norm", "median"),
             i1_share_day=("i1_share", "median"),

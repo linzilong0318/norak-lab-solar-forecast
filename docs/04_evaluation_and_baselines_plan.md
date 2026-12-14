@@ -1,11 +1,11 @@
-# 第 4 阶段：评测框架、数学指标体系与四大固定基线
+# 第 4 阶段：评测框架、数学指标体系与三大固定基线
 
 > **承上启下**：
-> - **上游输入**：[`data/processed/modeling_base_day1_15min.csv`](../data/processed/modeling_base_day1_15min.csv)（主评测基表）、[`data/processed/modeling_base_15min.csv`](../data/processed/modeling_base_15min.csv)（Day-0 近端对照基表）、[`data/processed/daily_station_health_and_capacity.csv`](../data/processed/daily_station_health_and_capacity.csv)。
-> - **核心代码**：[`src/norak_solar/evaluation.py`](../src/norak_solar/evaluation.py) & [`src/norak_solar/features.py`](../src/norak_solar/features.py)（折内等效朝向拟合）。
+> - **上游输入**：[`data/processed/dataset_15min_day1_forecast.csv`](../data/processed/dataset_15min_day1_forecast.csv)（主评测基表）、[`data/processed/dataset_15min_day0_initial.csv`](../data/processed/dataset_15min_day0_initial.csv)（Day-0 近端对照基表）、[`data/processed/station_daily_capacity.csv`](../data/processed/station_daily_capacity.csv)。
+> - **核心代码**：[`src/norak_solar/evaluation.py`](../src/norak_solar/evaluation.py)。
 > - **配套 Notebook**：[`notebooks/04_evaluation_framework_and_baselines.ipynb`](../notebooks/04_evaluation_framework_and_baselines.ipynb)（产出 `fig14 ~ fig15`、`baselines_oof_day1.csv`、`baselines_oof_day0.csv`、`baselines_cv_summary.json`）。
 > - **回归防线**：[`tests/test_evaluation.py`](../tests/test_evaluation.py) & [`tests/test_features_and_baselines.py`](../tests/test_features_and_baselines.py)。
-> - **下游衔接**：本阶段锁定的四条固定基线 OOF 与 6 折 CV 框架，直接作为 [`docs/05_feature_engineering_plan.md`](05_feature_engineering_plan.md) 及第 6~7 阶段的统一“裁判系统”。
+> - **下游衔接**：本阶段锁定的三条固定基线 OOF 与 6 折 CV 框架，直接作为 [`docs/05_feature_engineering_plan.md`](05_feature_engineering_plan.md) 及第 6~7 阶段的统一“裁判系统”。
 
 ---
 
@@ -16,8 +16,8 @@
 2. **专治预报误差的特征会被错误剪枝**（例如第 5 阶段的 `F2` 小时前后文特征在观测天气上几乎无效，但在真实 Day-1 预报上立下头功）。
 
 因此，本工程锁定 **双气象对照评测协议**：
-- **主决策口径（`IFS 9km Day-1`，即 `modeling_base_day1_15min.csv`）**：采用 Open-Meteo ECMWF IFS 9 km 提前 ~24h 的真实历史预报（100% 覆盖全部 6 折 CV 与 36 天 Holdout），作为第 5~7 阶段特征选型、架构对比与超参决策的 **唯一主榜**；
-- **近端辅助口径（`IFS 9km Day-0`，即 `modeling_base_15min.csv`）**：采用 9 km 0~6h 近端初始场，用于量化预报时效退化幅度（Day-0 vs Day-1），并支撑第 6 阶段全时效稳健性检验。
+- **主决策口径（`IFS 9km Day-1`，即 `dataset_15min_day1_forecast.csv`）**：采用 Open-Meteo ECMWF IFS 9 km 提前 ~24h 的真实历史预报（100% 覆盖全部 6 折 CV 与 36 天 Holdout），作为第 5~7 阶段特征选型、架构对比与超参决策的 **唯一主榜**；
+- **近端辅助口径（`IFS 9km Day-0`，即 `dataset_15min_day0_initial.csv`）**：采用 9 km 0~6h 近端初始场，用于量化预报时效退化幅度（Day-0 vs Day-1），并支撑第 6 阶段全时效稳健性检验。
 
 ---
 
@@ -91,9 +91,9 @@ $$\text{SS}_{B1} = \left(1 - \frac{\text{RMSE}_{\text{model}}}{\text{RMSE}_{B1}}
 
 ---
 
-## 4. 四大固定基线方案完整流程详解（新手必读）
+## 4. 三大固定基线方案完整流程详解（新手必读）
 
-在引入任何机器学习之前，我们构建了四条物理含义清晰、零泄漏的固定基线，明确划定“天气预报本身的价值”、“纯物理公式的上限”与“超短期实测外推的基准”：
+在引入任何机器学习之前，我们构建了三条物理含义清晰、零泄漏、且不含任何未知物理参数猜测的固定基线，明确划定“天气预报本身的价值”、“纯物理公式的上限”与“超短期实测外推的基准”：
 
 ### 4.1 `B0_24h`：24 小时昨日同时刻晴空持续法（无气象预报）
 
@@ -113,25 +113,15 @@ $$\text{SS}_{B1} = \left(1 - \frac{\text{RMSE}_{\text{model}}}{\text{RMSE}_{B1}}
      $$\hat{y}_{\text{norm}}(t) = \frac{\text{ssrd}_{kt}(t)}{1000.0}$$
   2. 送入四步物理后处理（乘 Channel A 硬件装机 $C_{\text{eff}}$ → 限电削顶 $P_{\text{clip}}$ → 1.15× 铭牌上限 → 夜间归零）输出 kW。
 
-### 4.3 `B2_24h`：折内拟合等效朝向 POA + Faiman 温度折减物理基线
+> [!NOTE]
+> **为什么不再保留 `B2_24h`（折内拟合等效朝向 POA + Faiman 温度折减）基线？** 本场站无组件倾角/方位角图纸、无背板散热与温度系数标定，且存在冬季低角建筑遮挡。实测中反演出的等效倾角 6/7 台撞在优化下界 `0°`、方位角无物理意义（放开范围后甚至朝北），且 `B2_24h` 相对 `B1_24h` 仅 `+0.21 pp`、冬季折反降 `-0.70 pp`。其增益本质来自温度折减项，而该信息已由第 5 阶段特征 `t_cell_faiman / eff_ghi_temp_adj` 交给树模型按站点自适应学习。该基线假设过多、无法证明其“物理正确”，已连同全部 POA / Erbs / 倾角反演代码一并移除。
 
-- **定位**：纯物理机理上限——由于运维无法提供组件倾角与方位角，我们用历史晴空数据自动反演每台逆变器的等效朝向 `(tilt, azimuth)` 并叠加 Faiman 组件背板温度模型，剥离“纯物理能做到什么程度”与“机器学习真正能学到什么额外规律”。
-- **具体计算流程（严格折内拟合，零跨折泄漏）**：
-  1. **直/散射分解**：用 `pvlib.irradiance.erbs` 将商业白名单字段 `ssrd_kt` 分解为法向直射 `dni_erbs` 与水平散射 `dhi_erbs`（离线与线上 100% 一致）；
-  2. **训练折内等效朝向反演**：仅在当前折训练集（`date <= fold.train_end`）内筛选晴空未限电高太阳角样本（`elev >= 12°`, `ssrd_kt >= 150`, `tcc <= 0.25`, `kt_ec >= 0.55`），对每台逆变器执行“粗网格扫描（倾角 `0~35°` × 方位角 `120~240°`）→ Nelder-Mead 连续精调”，最小化以下物理预测与实测 `power_norm` 的均方误差，求出最优 `(tilt_deg, azimuth_deg, scale_k)`：
-     - **Hay-Davies 斜面辐照模型**：计算给定 `(tilt, azimuth)` 下的斜面总辐照 $\text{POA}(t)$（地面反照率 `albedo = 0.15`）；
-     - **Faiman 电池片温度模型**（含 `+2.08 °C` 园区微气候热岛常偏，默认散热参数 $U_0 = 25.0,\, U_1 = 6.84$）：
-       $$T_{\text{cell}}(t) = \big(T_{2m}(t) + 2.08\big) + \frac{\text{POA}(t)}{25.0 + 6.84 \cdot v_{10m}(t)}$$
-     - **晶硅温度折减物理出力**（标准功率温度系数 `-0.4%/°C`，STC 基准 `25°C`）：
-       $$\hat{y}_{\text{norm}, B2}(t) = k \cdot \frac{\text{POA}(t)}{1000} \cdot \Big(1 - 0.004 \cdot \big(T_{\text{cell}}(t) - 25.0\big)\Big)$$
-  3. **外层验证折推理**：将训练折拟合得到的 `(tilt, azimuth, k)` 固定应用到外层验证折，再经四步物理后处理输出 kW。
-
-### 4.4 `B0_4h`：4 小时（16 步）超短期实测晴空持续法
+### 4.3 `B0_4h`：4 小时（16 步）超短期实测晴空持续法
 
 - **定位**：4h 超短期模型在 `15m ~ 1h` 短步长上必须打败的强基准，同时标定“实时实测外推”与“数值天气预报”的优势交叉时刻。
 - **具体计算流程（严格遵循 `t_obs = t0 - 15min`）**：
   1. 在起报时刻 $t_0$，读取最近一个已完整结束格 `t_obs = t0 - 15min` 的实测状态；
-  2. 判断 `t_obs` 是否满足可用条件：`is_valid_train == True`（未缺失、未故障、未处于 `南-1` 削顶平顶）且白天高光（`elev >= 5°` 且 `cs_ghi >= 50 W/m²`）；
+  2. 判断 `t_obs` 是否满足可用条件（仅用 `<= t_obs` 的瞬时因果状态，严禁使用整日事后异常标志）：实测非缺失、`active_power_kw > 0.05`、非故障、非楼顶网关断联、非 `南-1` 削顶平顶、`power_norm <= 1.8`，且白天高光（`elev >= 5°` 且 `cs_ghi >= 50 W/m²`）；
   3. 若可用，则将 `t_obs` 时刻的实测晴空出力比 $k_{t,\text{obs}}(t_{\text{obs}}) = \operatorname{clip}\!\big(y_{\text{norm}}(t_{\text{obs}}) / (\text{cs\_ghi}(t_{\text{obs}})/1000),\, 0,\, 1.25\big)$ 持续外推至未来第 $h = 1 \dots 16$ 步的理论晴空辐照：
      $$\hat{y}_{\text{norm}}(t_0, h) = k_{t,\text{obs}}(t_{\text{obs}}) \cdot \frac{\text{cs\_ghi}(t_{\text{obs}} + h \cdot 15\text{m})}{1000}$$
   4. **平滑兜底回退**：若 `t_obs` 处于夜间、晨昏极低角、采集断联或主动限电削顶，自动无缝回退至 `B1_24h`（$\text{ssrd}_{kt}/1000$）；
@@ -141,42 +131,44 @@ $$\text{SS}_{B1} = \left(1 - \frac{\text{RMSE}_{\text{model}}}{\text{RMSE}_{B1}}
 
 ## 5. 第 4 阶段实测基线终榜与核心物理洞察
 
-全部 4 条基线已在 [`notebooks/04_evaluation_framework_and_baselines.ipynb`](../notebooks/04_evaluation_framework_and_baselines.ipynb) 中完成 6 折 CV 全量实跑（结果保存至 [`data/processed/baselines_oof_day1.csv`](../data/processed/baselines_oof_day1.csv)、[`baselines_oof_day0.csv`](../data/processed/baselines_oof_day0.csv) 与 [`baselines_cv_summary.json`](../data/processed/baselines_cv_summary.json)）。
+全部 3 条基线已在 [`notebooks/04_evaluation_framework_and_baselines.ipynb`](../notebooks/04_evaluation_framework_and_baselines.ipynb) 中完成 6 折 CV 全量实跑（结果保存至 [`data/processed/baselines_oof_day1.csv`](../data/processed/baselines_oof_day1.csv)、[`baselines_oof_day0.csv`](../data/processed/baselines_oof_day0.csv) 与 [`baselines_cv_summary.json`](../data/processed/baselines_cv_summary.json)）。所有准确率均为**映射回真实功率 kW 后**计算；各列指标的精确含义见 [`docs/01_station_data_overview.md`](01_station_data_overview.md) §2.3。
 
-### 5.1 24h 三条基线 6 折 CV 均值总榜（默认分母 `rated_kw`）
+### 5.1 24h 两条基线 6 折 CV 均值总榜（默认分母 `rated_kw`）
 
 | 气象源视角 | 基线 | 7 机等权白天% | 7 机等权全天% | 装机加权白天% | 有效容量白天% | 全站 540kW 白天% | 全站 540kW 全天% | 白天 MAE (kW) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`IFS 9km Day-1`（主榜）** | **`B0_24h`（昨日持续）** | 87.84% | 91.50% | 87.53% | 79.83% | 88.29% | 92.32% | 6.34 |
 | **`IFS 9km Day-1`（主榜）** | **`B1_24h`（水平物理）** | **91.67%** | **94.21%** | 91.79% | 86.35% | 92.43% | 95.20% | 4.29 |
-| **`IFS 9km Day-1`（主榜）** | **`B2_24h`（POA+温补）** | **91.79%** | **94.30%** | 92.00% | 86.55% | 92.68% | 95.39% | 4.29 |
 | `IFS 9km Day-0`（近端辅榜） | `B1_24h`（水平物理） | 92.22% | 94.58% | 92.38% | 87.26% | 93.21% | 95.62% | 3.96 |
-| `IFS 9km Day-0`（近端辅榜） | `B2_24h`（POA+温补） | 92.24% | 94.61% | 92.42% | 87.29% | 93.23% | 95.67% | 4.04 |
+
+> `B0_24h` 不使用气象预报，因此 Day-0 / Day-1 两榜数值相同。
 
 - **日级配对 Bootstrap 显著性（1,000×，179 个验证日）**：
-  - `B1_24h vs B0_24h`（Day-1 预报本身价值）：**`+4.09 pp`**（95% CI `[+2.86, +5.30] pp`，高度显著）；
-  - `B2_24h vs B1_24h`（Day-1）：**`+0.21 pp`**（95% CI `[+0.07, +0.34] pp`，显著，但仅在夏秋 F4/F5/F6 胜出，冬季 F1 反降）。
+  - `B1_24h vs B0_24h`（Day-1 预报本身的价值）：**`+4.09 pp`**（95% CI `[+2.86, +5.30] pp`，高度显著）；
+  - `B1_24h` 的 Day-0 对 Day-1（预报时效退化幅度）：**`+0.51 pp`**（95% CI `[+0.18, +0.86] pp`，显著）。
 
 ### 5.2 4h（16 步）超短期滚动分桶基准（`B0_4h` vs `B1_24h`）
 
-| 预见期步长分桶 | `B0_4h` 白天% (Day-1) | `B1_24h` 白天% (Day-1) | `B0_4h - B1` (pp) | `B0_4h` 全天% (Day-1) | `B0_4h - B1` (对 Day-0) |
+| 预见期步长分桶 | `B0_4h` 白天% (Day-1) | `B1_24h` 白天% (Day-1) | `B0_4h - B1` (pp) | `B0_4h` 全天% (Day-1) | `B0_4h - B1` 白天 (Day-0) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`15min (h=1)`** | **94.95%** | 91.67% | **`+3.29 pp`** | **96.47%** | `+2.75 pp` |
-| **`30min (h=2)`** | **94.00%** | 91.67% | **`+2.33 pp`** | **95.80%** | `+1.79 pp` |
-| **`1h (h=1..4)`** | **93.84%** | 91.67% | **`+2.17 pp`** | **95.69%** | `+1.63 pp` |
-| **`2h (h=5..8)`** | **92.37%** | 91.67% | **`+0.70 pp`** | **94.68%** | `+0.19 pp` |
-| **`4h (h=9..16)`** | 91.13% | **91.67%** | **`-0.54 pp`** | 93.83% | `-0.96 pp` |
-| **`all_4h (h=1..16)`** | **92.02%** | 91.67% | **`+0.35 pp`** | **94.44%** | `-0.11 pp` |
+| **`15min (h=1)`** | **94.80%** | 91.67% | **`+3.13 pp`** | **96.37%** | `+2.62 pp` |
+| **`30min (h=2)`** | **93.89%** | 91.67% | **`+2.22 pp`** | **95.73%** | `+1.70 pp` |
+| **`1h (h=1..4)`** | **93.74%** | 91.67% | **`+2.08 pp`** | **95.63%** | `+1.56 pp` |
+| **`2h (h=5..8)`** | **92.35%** | 91.67% | **`+0.68 pp`** | **94.67%** | `+0.19 pp` |
+| **`4h (h=9..16)`** | 91.14% | **91.67%** | **`-0.53 pp`** | 93.83% | `-0.93 pp` |
+| **`all_4h (h=1..16)`** | **92.00%** | 91.67% | **`+0.34 pp`** | **94.43%** | `-0.11 pp` |
 
-![四大基线 6 折 CV 对比与 4h 步长交叉曲线](figures/fig14_baselines_cv_comparison.png)
+![基线 6 折 CV 对比与 4h 步长交叉曲线](figures/fig14_baselines_cv_comparison.png)
 
-### 5.3 直接指导第 5~7 阶段的三大物理洞察
+> 注：`B0_4h` 的“实测可用”判据已改为仅依赖 `<= t_obs` 的瞬时因果状态，较早期版本（使用含整日事后标志的 `is_valid_train`）数值有 `0.05 ~ 0.15 pp` 的微小下调，这是修复日内前瞻后的真实可部署口径。
 
-![反推等效朝向诊断与天气/日内偏置切片](figures/fig15_fitted_orientation_and_slice_diag.png)
+### 5.3 直接指导第 5~7 阶段的物理洞察
 
-1. **全厂阵列实证为“近水平/低倾角 + 冬季低角遮挡”**：折内晴空拟合显示 7 台逆变器等效倾角全部收敛至 **`0.0° ~ 0.8°`**（`楼顶-2` 为 `0.81°`，其余 6 台均为 `0.0°`）。因此斜面几何转换（POA）增益趋近于零，**`B2_24h` 在夏秋的增益本质上来自 Faiman 组件温升折减**（大幅削减正午与午后系统性高估）。这为第 5 阶段直接跳过斜面 POA 特征、重点做 Faiman 温度折减与太阳角×季节交互提供了铁证；
-2. **24h 机器学习的三大核心提分矿区**：① 压低多云天（`tcc 0.2~0.8` 时 `B1` 白天准确率仅 `~89.5%`）的时间与云量误差；② 联合 `solar_elevation × solar_azimuth × day_of_year × t2m_c` 解耦冬季低角遮挡与夏季高温衰减；③ 消除 `B1_24h` 全天候 `+1.0 ~ +3.9 kW` 的系统性正偏置；
-3. **4h 超短期交叉点精确落在 `105 ~ 135 分钟`**：在 `15m ~ 1h` 窗口，简单实测持续法已大幅超越纯气象预报 `+2.2 ~ +3.3 pp`，在 `2h` 附近与数值预报交叉，到 `3~4h` 落后于数值预报——强力验证了第 7 阶段采用 **“24h 气象基座 + 4h 步长条件残差精修”** 协同架构的必要性。
+![B1_24h 按天气型与日内时段的误差切片](figures/fig15_b1_error_slice_diagnostics.png)
+
+1. **`B1_24h` 系统性正偏置，且在多云与正午最严重**：天气型切片中晴天/多云/阴雨的平均偏置分别为 `+1.68 / +2.84 / +1.69 kW`，多云天（`tcc 0.2~0.8`）白天准确率仅 `89.49%`；日内切片中正午（方位角 165°~195°）偏置 `+2.81 kW`、准确率 `88.35%`，上午/下午偏置也达 `+2.47 / +2.11 kW`。这说明“水平面辐照 ÷ 1000”忽略了高辐照下的温度折减与遮挡/老化损耗，是机器学习最大的提分矿区；
+2. **不再用猜测的物理参数去“证明”阵列几何**：本阶段曾尝试用晴空数据反演等效倾角/方位角，结果在无图纸与冬季遮挡混淆下不可辨识（详见 §4.3 的说明），因此不再声称阵列“近水平”。树模型将通过 `solar_elevation × solar_azimuth × day_of_year × t2m_c × station_id` 直接从数据中学习真实响应；
+3. **4h 超短期交叉点精确落在 `105 ~ 135 分钟`**：在 `15m ~ 1h` 窗口，简单实测持续法已大幅超越纯气象预报 `+2.1 ~ +3.1 pp`，在 `2h` 附近与数值预报交叉，到 `3~4h` 落后于数值预报——强力验证了第 7 阶段采用 **“24h 气象基座 + 4h 步长条件残差精修”** 协同架构的必要性。
 
 ---
 

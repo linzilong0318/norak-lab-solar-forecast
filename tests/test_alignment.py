@@ -1,4 +1,4 @@
-"""测试气象 1h->15min 相位对齐、单位换算、tcc-only 白名单、CSV 读写以及 10 倍电流异常修复。"""
+"""测试气象 1h->15min 相位对齐、Day-1 合并补缺、tcc-only 白名单、CSV 读写以及按日因果 10× 电流修复。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from norak_solar.capacity import fix_rooftop_10x_current_bug
 from norak_solar.config import read_table, write_table
 from norak_solar.weather import (
     align_hourly_weather_to_15min,
+    build_day1_weather_hourly,
     build_master_grid,
     compute_astro_table,
 )
@@ -18,6 +19,7 @@ def test_weather_alignment_recovers_clear_sky_phase_and_units():
     """验证 EC HRES 1h->15min 对齐能够精确还原晴空辐照相位、完成物理单位换算并过滤非白名单云量。"""
     grid = build_master_grid("2026-06-15 00:00:00", "2026-06-17 23:45:00")
     astro = compute_astro_table(grid, latitude=31.024458, longitude=121.154053)
+    assert list(astro.columns) == ["solar_elevation", "solar_azimuth", "cs_ghi", "is_daytime_astro"]
 
     # 人工构造严格符合 EC/ERA5 前一小时均值口径 [H-1:00, H:00) 的逐小时辐照
     hourly_idx = pd.date_range("2026-06-15 00:00:00", "2026-06-18 01:00:00", freq="1h")
@@ -48,7 +50,7 @@ def test_weather_alignment_recovers_clear_sky_phase_and_units():
     aligned = align_hourly_weather_to_15min(hourly_df, astro)
 
     # 断言 1：商业版 tcc-only 白名单生效，分层云量与 direct/diffuse 均不存在
-    for forbidden in ("lcc", "mcc", "hcc", "direct_radiation", "diffuse_radiation"):
+    for forbidden in ("lcc", "mcc", "hcc", "direct_radiation", "diffuse_radiation", "ssr_lin"):
         assert forbidden not in aligned.columns
     mid_day = aligned.loc["2026-06-16 00:00":"2026-06-16 23:45"]
     assert np.allclose(mid_day["t2m_c"].dropna(), 25.0, atol=1e-4)
@@ -75,14 +77,54 @@ def test_weather_alignment_preserves_missing_tail_nan():
     assert tail["is_ec_ssrd_missing"].all()
 
 
-def test_fix_rooftop_10x_current_bug():
-    """验证楼顶逆变器组串电流 10 倍小数点漂移（> 35 A）能够被精确识别并除以 10 修复。"""
-    idx = pd.date_range("2026-05-01 10:00", periods=10, freq="1min")
-    pv_i = pd.DataFrame({"PV1": [12.0, 13.0, 140.0, 150.0, 160.0, 14.0, 13.0, 12.0, 11.0, 10.0]}, index=idx)
-    fixed, audit = fix_rooftop_10x_current_bug(pv_i, threshold_a=35.0)
+def test_build_day1_weather_hourly_gap_fill_and_prepend(tmp_path):
+    """验证合并后的 build_day1_weather_hourly 既能透明补缺又能按需拼接早期 0.25° 历史。"""
+    idx_9 = pd.date_range("2025-10-01 00:00:00", periods=4, freq="1h", name="timestamp")
+    idx_25 = pd.date_range("2025-09-30 22:00:00", periods=6, freq="1h", name="timestamp")
+    d9 = pd.DataFrame(
+        {"ssrd": [0.0, 100.0, 200.0, 300.0], "t2m": [290.0, np.nan, 292.0, 293.0], "tcc": [0.1, 0.2, 0.3, 0.4]},
+        index=idx_9,
+    )
+    d25 = pd.DataFrame(
+        {"ssrd": [0.0, 0.0, 0.0, 95.0, 195.0, 295.0], "t2m": [288.0, 289.0, 290.0, 291.0, 292.0, 293.0], "tcc": [0.5] * 6},
+        index=idx_25,
+    )
+    p9 = write_table(d9, tmp_path / "d9.csv", index=True)
+    p25 = write_table(d25, tmp_path / "d25.csv", index=True)
+
+    only_9 = build_day1_weather_hourly(p9, p25, prepend_early_history=False)
+    assert len(only_9) == 4
+    assert np.isclose(only_9.loc[pd.Timestamp("2025-10-01 01:00:00"), "t2m"], 291.0)
+    assert list(only_9["is_ifs025_fallback"]) == [False, True, False, False]
+
+    full = build_day1_weather_hourly(p9, p25, prepend_early_history=True)
+    assert len(full) == 6
+    assert list(full["is_ifs025_fallback"]) == [True, True, False, True, False, False]
+
+
+def test_fix_rooftop_10x_current_bug_causal_by_day():
+    """验证按日因果 10× 电流修复：正常日不受影响、异常日整日÷10、且篡改未来日不影响历史日。"""
+    idx = pd.DatetimeIndex(
+        [
+            "2026-04-22 11:00:00",
+            "2026-04-22 12:00:00",
+            "2026-04-23 11:00:00",
+            "2026-04-23 12:00:00",
+            "2026-04-24 12:00:00",
+        ]
+    )
+    pv_i = pd.DataFrame({"PV1": [12.0, 15.0, 20.0, 140.0, 13.0]}, index=idx)
+    fixed, audit = fix_rooftop_10x_current_bug(pv_i, threshold_a=25.0)
     assert audit is not None
-    assert audit["trigger_rows_gt_35a"] == 3
-    assert np.allclose(fixed["PV1"].values, [12.0, 13.0, 14.0, 15.0, 16.0, 14.0, 13.0, 12.0, 11.0, 10.0])
+    assert audit["affected_days"] == 1
+    assert audit["bug_start_date"] == "2026-04-23"
+    assert np.allclose(fixed["PV1"].values, [12.0, 15.0, 2.0, 14.0, 13.0])
+
+    # 因果验证：将未来 04-24 改成 180A，不应改变 04-22 的结果
+    pv_mut = pv_i.copy()
+    pv_mut.loc["2026-04-24 12:00:00", "PV1"] = 180.0
+    fixed_mut, _ = fix_rooftop_10x_current_bug(pv_mut, threshold_a=25.0)
+    assert np.allclose(fixed.loc["2026-04-22", "PV1"].values, fixed_mut.loc["2026-04-22", "PV1"].values)
 
 
 def test_csv_utf8_sig_roundtrip_preserves_chinese_and_datetimes(tmp_path):

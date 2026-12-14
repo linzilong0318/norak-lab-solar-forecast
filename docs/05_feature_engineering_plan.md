@@ -1,11 +1,20 @@
 # 第 5 阶段：24h 短期模型特征工程字典与严格消融报告
 
 > **承上启下**：
-> - **上游输入**：[`data/processed/modeling_base_day1_15min.csv`](../data/processed/modeling_base_day1_15min.csv)、[`data/processed/daily_station_health_and_capacity.csv`](../data/processed/daily_station_health_and_capacity.csv)、[`data/processed/baselines_oof_day1.csv`](../data/processed/baselines_oof_day1.csv)（第 4 阶段裁判标尺）。
+> - **上游输入**：[`data/processed/dataset_15min_day1_forecast.csv`](../data/processed/dataset_15min_day1_forecast.csv)、[`data/processed/station_daily_capacity.csv`](../data/processed/station_daily_capacity.csv)、[`data/processed/baselines_oof_day1.csv`](../data/processed/baselines_oof_day1.csv)（第 4 阶段裁判标尺）。
 > - **核心代码**：[`src/norak_solar/features.py`](../src/norak_solar/features.py) & [`src/norak_solar/modeling.py`](../src/norak_solar/modeling.py)。
 > - **配套 Notebook**：[`notebooks/05_feature_engineering_ablation.ipynb`](../notebooks/05_feature_engineering_ablation.ipynb)（产出 `fig16 ~ fig17`、[`selected_features_24h.json`](../data/processed/selected_features_24h.json)、[`stage05_ablation_summary.json`](../data/processed/stage05_ablation_summary.json)）。
 > - **回归防线**：[`tests/test_modeling.py`](../tests/test_modeling.py)。
 > - **下游衔接**：本阶段锁定的 **23 维生产特征清单 `Clean23`** 直接送入 [`docs/06_24h_modeling_plan.md`](06_24h_modeling_plan.md) 开展多架构、跨天气源与多算法族深度建模。
+
+---
+
+## 0. 本阶段评测口径速读（`M3 / M1` 与指标含义）
+
+- **`M3`（全局共享，1 个模型）**：把 7 台逆变器经 $C_{\text{eff}}$ 标幺化后（`power_norm = P / C_eff`）合并训练 **同一个** LightGBM，靠类别特征 `station_id / area_group / inverter_model` 区分个体差异。本阶段所有“特征是否有效”的判据均以 `M3` 为主。
+- **`M1`（单机独立，7 个模型）**：每台机只用自己的历史数据训练 **各自的** 模型（常量列 `station_id / area_group / inverter_model` 自动剔除），作为对照。完整的 `M1 / M2a / M2b / M3` 定义见 [`docs/01_station_data_overview.md`](01_station_data_overview.md) §2.2。
+- **指标均为真实功率口径**：模型训练时优化标准化目标 `power_norm`，但消融表中的所有准确率都是 **经四步物理后处理还原为 kW 之后**，与实测功率对比算出。
+- **常见列含义**：`6 折白天%` = 每折内 7 台机各自白天准确率（分母为各自铭牌）等权平均，再对 6 折平均；`全站 540kW 白天%` = 7 台同时有效时刻的功率求和后，以 540 kW 为分母的聚合准确率；`13 月阻塞白天%` = 按月留一并隔离前后 3 天的稳态验证。完整指标字典见 [`docs/01_station_data_overview.md`](01_station_data_overview.md) §2.3。
 
 ---
 
@@ -15,7 +24,7 @@
 
 1. **商业版 EC HRES 白名单（云量仅用 `tcc`）**：仅允许使用商业 EC HRES 确认提供的常规气象要素，云量仅保留总云量 `tcc`（不启用分层云 `lcc/mcc/hcc`），严禁引入商业接口不提供的 `direct / diffuse` 直散辐射；
 2. **严禁触碰目标功率滞后**：24h 短期基座定位为“纯气象 + 天文 + 硬件装机”驱动，断联时可独立兜底；所有实时功率/残差滞后特征统一归入第 7 阶段（4h 超短期模型）；
-3. **跳过斜面 POA 特征组（`F1b`）**：第 4 阶段折内晴空反演已证实全厂 7 台逆变器等效安装倾角仅 `0.0° ~ 0.8°`（近似平铺/微倾），斜面转换 `poa_est ≈ ssrd_kt`，不再引入冗余拟合特征；
+3. **不做基于猜测参数的斜面 POA / 倾角反演特征**：本场站无组件倾角/方位角图纸，且冬季存在低角遮挡，等效朝向不可辨识（详见第 4 阶段 §4.3 说明），因此只使用水平面总辐照 `ssrd_kt`。组件温度 `t_cell_faiman` 与 `eff_ghi_temp_adj` 仅作为单调物理交互**代理特征**交给树模型，具体折减斜率由模型按站点与季节自适应学习；
 4. **控制变量与防泄漏消融**：全部消融固定同一默认正则化 LightGBM（等权 MSE 拟合硬件标准化 `power_norm`，每折末尾 15% 完整自然日时序早停 + 1.15× 树数全量重训），以 **6 折扩展 CV（`IFS 9km Day-1`）** 为主判据、**13 月阻塞 CV** 为稳态辅判据、**1,000× 日级配对 Bootstrap** 为显著性门槛。
 
 ---
@@ -98,7 +107,6 @@
 | 实验 / 候选特征集 | M3 特征数 | M3 6 折白天% | M3 6 折全天% | M3 全站 540kW 白天% | M3 13 月阻塞白天% | M1 6 折白天% | M3 相对 `B1` 提升 (95% CI) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `B1_24h`（第 4 阶段水平物理基线） | — | 91.67% | 94.21% | 92.43% | — | — | 基准 |
-| `B2_24h`（第 4 阶段 POA+温补物理） | — | 91.79% | 94.30% | 92.68% | — | — | `+0.21 pp [+0.07, +0.34]` |
 | `Exp 5.0`（`F0` 核心物理气象+天文） | 8 | 92.352% | 94.663% | 93.010% | 92.349% | 92.320% | `+0.66 pp [+0.41, +0.90]` |
 | `Exp 5.1`（`F0 + F1a`） | 14 | 92.378% | 94.686% | 92.973% | 92.341% | 92.337% | `+0.71 pp [+0.49, +0.94]` |
 | `Exp 5.2`（`F0 + F1a + F2` 上下文） | 23 | 92.497% | 94.766% | 93.144% | 92.536% | **92.521%** | `+0.80 pp [+0.56, +1.04]` |
@@ -125,7 +133,7 @@
 
 ### 4.3 核心结论与锁定生产特征资产
 
-1. **7 台逆变器相对纯物理基线 100% 正增益（`+0.46 ~ +1.84 pp`）**，全站 540 kW 白天准确率达 **`93.33%`**、全天准确率达 **`95.70%`**，相对 `B1_24h` 显著提升 **`+0.93 pp`**（95% CI `[+0.65, +1.19]`），相对 `B2_24h` 亦显著提升 **`+0.72 pp`**（95% CI `[+0.49, +0.95]`）；
+1. **7 台逆变器相对纯物理基线 100% 正增益（`+0.46 ~ +1.84 pp`）**，全站 540 kW 白天准确率达 **`93.33%`**、全天准确率达 **`95.70%`**，相对 `B1_24h` 显著提升 **`+0.93 pp`**（95% CI `[+0.65, +1.19]`）；
 2. **线上商业 EC HRES 接口极简依赖**：最终锁定的 **`Clean23`**（已导出至 [`data/processed/selected_features_24h.json`](../data/processed/selected_features_24h.json)）在线上仅需商业接口推送 **4 个核心基础气象字段**：**`ssrd`、`tcc`、`t2m`、`ws10m`**（彻底摆脱了对 `rh / sp / tp / lcc / mcc / hcc / direct / diffuse` 的依赖）；
 3. **对第 6 阶段的直接启示**：`M3` 全局模型在 `停车场南-1号` 上以 **`94.26%`** 暴打 `M1` 单机模型（`92.12%`）高达 **`+2.14 pp`**（因为 `南-1` 近一半白天处于限电状态，未削顶训练样本稀疏，全局共享带来了决定性的跨机知识迁移）；而停车场 `南-2 / 南-3 / 北-5` 上 `M1` 略微领先 `0.08 ~ 0.30 pp`，提示第 6 阶段值得进一步验证 **分区/机型分组架构（`M2a / M2b`）** 与 **CatBoost / XGBoost 算法族**。
 

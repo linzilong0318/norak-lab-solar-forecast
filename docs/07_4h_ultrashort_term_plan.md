@@ -1,7 +1,7 @@
 # 第 7 阶段：4 小时（16 步）超短期残差精修模型与双模型协同方案（待执行）
 
 > **承上启下**：
-> - **上游输入**：第 6 阶段产出的严格折外预测 `data/processed/oof_24h_base_day1.csv`（及 `oof_24h_base_day0.csv`）、[`data/processed/modeling_base_day1_15min.csv`](../data/processed/modeling_base_day1_15min.csv) 与 [`daily_station_health_and_capacity.csv`](../data/processed/daily_station_health_and_capacity.csv)。
+> - **上游输入**：第 6 阶段产出的严格折外预测 `data/processed/oof_24h_base_day1.csv`（及 `oof_24h_base_day0.csv`）、[`data/processed/dataset_15min_day1_forecast.csv`](../data/processed/dataset_15min_day1_forecast.csv) 与 [`data/processed/station_daily_capacity.csv`](../data/processed/station_daily_capacity.csv)。
 > - **核心代码**：[`src/norak_solar/evaluation.py`](../src/norak_solar/evaluation.py)（滚动起源评测器 `build_rolling_4h_eval_frame` & `evaluate_rolling_4h_buckets`）、`features.py`、`modeling.py`。
 > - **计划 Notebook**：`notebooks/07_4h_ultrashort_term_forecasting.ipynb`（待第 6 阶段完成后启动，并在本阶段末尾 **一次性解封 36 天 Holdout 盲测验收**）。
 
@@ -37,6 +37,7 @@ $$\hat{y}_{\text{norm}, i}^{\text{4h}}(t_0, h) = \hat{y}_{\text{norm}, i}^{\text
 ```
 
 - **严格公式**：在触发时刻 `issue_time = t0`，系统可读取的最新完整实测格为 **`obs_time = t0 - 15min`**；未来第 $h \in \{1 \dots 16\}$ 步目标时刻为 `target_time = t0 + (h - 1) * 15min = obs_time + h * 15min`。
+- **日内实时可用性纯因果判据**：判断 `obs_time` 是否可用仅允许读取 `<= obs_time` 的瞬时遥测状态（`active_power_kw > 0.05`、非缺失、非故障、非限电削顶、非楼顶网关断联），**严禁依赖整日事后统计标志**（`is_abnormal_zero_day / is_site_outage`），杜绝日内前瞻；线上部署时亦需核对停车场 ~5.3 分钟采样的入库延迟，确保 `[t0-15m, t0)` 在触发时已完整落库。
 - **严禁使用 24h 模型的训练集内（In-Sample）预测构造残差！** 树模型在训练集上的拟合误差远小于样本外真实误差；本阶段所有 4h 残差标签严格基于第 6 阶段 **折外预测（OOF）** 构造：
   $$r_i(t_0, h) = y_{\text{norm}, i}^{\text{actual}}\big(t(t_0, h)\big) - \hat{y}_{\text{norm}, i}^{\text{24h,OOF}}\big(t(t_0, h)\big)$$
 - **跨折边界清理**：训练折内强制满足目标末步 `target_time(t0, h) <= fold.train_end`，彻底阻断跨验证集边界的目标泄漏。

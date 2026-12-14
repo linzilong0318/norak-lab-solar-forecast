@@ -1,8 +1,8 @@
-"""天文几何计算、EC HRES / Open-Meteo 气象 1h→15min 物理对齐与传感器清洗归档模块。
+"""天文几何计算、ECMWF IFS / 商业 EC HRES 气象 1h→15min 物理对齐与场站传感器清洗模块。
 
 核心工程约定：
 1. 全局唯一时间网格为左端点标注 [t, t + 15min)，对应物理区间中点为 t + 7.5 min；
-2. 离线清洗与未来线上商业版 EC HRES 推理必须共用 `align_hourly_weather_to_15min`，
+2. 离线清洗与未来线上商业版 EC HRES 推理共用 `align_hourly_weather_to_15min`，
    保证单位转换、相位偏移与晴空指数 kt 插值口径 100% 一致；
 3. 云量特征仅保留总云量 `tcc`，严禁引入商业接口不提供的 `direct / diffuse` 或弃用的 `lcc / mcc / hcc`。
 """
@@ -17,9 +17,9 @@ import pvlib
 
 from .config import read_table
 
-# 参与主线建模的小时级气象列分类（通量类 vs 状态类）
-HOURLY_FLUX_COLS = ("ssrd", "tp", "sf")
-HOURLY_STATE_COLS = ("t2m", "sp", "rh", "ws10m", "tcc")
+# 参与对齐的小时级白名单气象列（通量类 vs 状态类）
+FLUX_COLS = ("ssrd", "tp", "sf")
+STATE_COLS = ("t2m_c", "sp_kpa", "rh", "ws10m", "tcc")
 
 
 def build_master_grid(
@@ -43,9 +43,7 @@ def compute_astro_table(
     输出字段说明：
         solar_elevation : 视太阳高度角 (°)，> 0° 判定为天文白天
         solar_azimuth   : 太阳方位角 (°)，正北=0°、正东=90°、正南=180°、正西=270°
-        solar_zenith    : 视太阳天顶角 (°) = 90° - solar_elevation
-        airmass_relative: 相对大气光学质量（反映低太阳角时阳光穿过大气层的衰减厚度）
-        cs_ghi/dni/dhi  : pvlib Ineichen 理论无云晴空水平总辐射 / 法向直射 / 水平散射 (W/m²)
+        cs_ghi          : pvlib Ineichen 理论无云晴空水平总辐射 (W/m²)
         is_daytime_astro: 天文白天布尔标记 (solar_elevation > 0°)
     """
     # 左对齐区间 [t, t+15m) 的物理中点是 t + 7.5 min，避免早晚产生 7.5 分钟系统偏差
@@ -58,20 +56,12 @@ def compute_astro_table(
     )
     solpos = location.get_solarposition(mid_times_tz)
     clearsky = location.get_clearsky(mid_times_tz, model="ineichen")
-    airmass = location.get_airmass(times=mid_times_tz, solar_position=solpos)
 
     astro_df = pd.DataFrame(
         {
             "solar_elevation": solpos["apparent_elevation"].values.astype("float32"),
             "solar_azimuth": solpos["azimuth"].values.astype("float32"),
-            "solar_zenith": solpos["apparent_zenith"].values.astype("float32"),
-            "airmass_relative": airmass["airmass_relative"]
-            .fillna(0.0)
-            .clip(0.0, 40.0)
-            .values.astype("float32"),
             "cs_ghi": clearsky["ghi"].clip(lower=0.0).values.astype("float32"),
-            "cs_dni": clearsky["dni"].clip(lower=0.0).values.astype("float32"),
-            "cs_dhi": clearsky["dhi"].clip(lower=0.0).values.astype("float32"),
         },
         index=grid,
     )
@@ -80,71 +70,49 @@ def compute_astro_table(
     return astro_df
 
 
-def load_clean_raw_csv(path: Path) -> pd.DataFrame:
-    """读取原始 EC 历史观测或场站传感器 CSV（清理 BOM、末尾多余空列 Unnamed:* 与尾部空格）。"""
-    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
-    df = df.drop(columns=[c for c in df.columns if c.startswith("Unnamed:")])
-    for c in df.columns:
-        if c != "timestamp":
-            df[c] = pd.to_numeric(df[c].astype(str).str.strip(), errors="coerce")
-    df["timestamp"] = pd.to_datetime(df["timestamp"].astype(str).str.strip())
-    return (
-        df.sort_values("timestamp")
-        .drop_duplicates("timestamp", keep="last")
-        .set_index("timestamp")
-    )
-
-
-def load_raw_ec_hourly(path: Path) -> pd.DataFrame:
-    """从原始零阶阶梯填充的 EC 15 分钟 CSV 中仅抽取真实整点 (:00) 观测记录。"""
-    ec_raw = load_clean_raw_csv(path)
-    return ec_raw[ec_raw.index.minute == 0].copy()
-
-
 def load_external_ifs_hourly(path: Path) -> pd.DataFrame:
     """读取 data/external/ 中归档的 Open-Meteo ECMWF IFS 小时级数据（已统一为商业 EC HRES 单位）。"""
     df = read_table(path, index_col="timestamp")
     return df.sort_index()
 
 
-def build_ifs9km_day1_filled_hourly(
+def build_day1_weather_hourly(
     ifs9km_day1_path: Path,
     ifs025_day1_path: Path,
+    prepend_early_history: bool = True,
 ) -> pd.DataFrame:
-    """对 9 km Day-1 历史预报中的少量非辐射缺口（如 2026-03-26~04-10 共 17 天温压风缺失）做透明补齐。
+    """构建完整小时级 Day-1 真实历史预报序列，并透明标记 0.25° 补齐段。
 
-    补齐来源为同期 100% 完整的 0.25° Day-1 预报 (`ifs025_day1`)，并显式写入 `is_ifs025_fallback` 标志位。
+    处理步骤：
+    1. 加载原生 9 km Day-1 预报（`2025-10-01 ~ 2026-12-02`），用同期 0.25° Day-1 填补内部少量非辐射缺口
+       （如 `2026-03-26 ~ 04-10` 共 17 天温压风缺失）；
+    2. 当 ``prepend_early_history=True``（默认）时，将 `2025-10-01` 之前的早期训练段（`2025-04-20 ~ 09-30`）
+       用 0.25° Day-1 拼接补齐，并写入布尔列 ``is_ifs025_fallback``。
+       注：全部 6 折 CV 验证窗（`2025-12` 起）与 36 天 Holdout 均 100% 处于 9 km Day-1 覆盖期内。
     """
     d9 = load_external_ifs_hourly(ifs9km_day1_path).copy()
-    d25 = load_external_ifs_hourly(ifs025_day1_path).reindex(d9.index)
+    d25_full = load_external_ifs_hourly(ifs025_day1_path).copy()
+    d25_aligned = d25_full.reindex(d9.index)
 
     fill_cols = ["ssrd", "t2m", "sp", "rh", "ws10m", "tcc", "tp"]
     any_filled = pd.Series(False, index=d9.index)
     for col in fill_cols:
-        if col in d9.columns and col in d25.columns:
-            miss = d9[col].isna() & d25[col].notna()
-            d9.loc[miss, col] = d25.loc[miss, col]
+        if col in d9.columns and col in d25_aligned.columns:
+            miss = d9[col].isna() & d25_aligned[col].notna()
+            d9.loc[miss, col] = d25_aligned.loc[miss, col]
             any_filled |= miss
     if "sf" in d9.columns:
         d9["sf"] = d9["sf"].fillna(0.0)
     d9["is_ifs025_fallback"] = any_filled.astype(bool)
-    return d9
 
+    if not prepend_early_history:
+        d9.index.name = "timestamp"
+        return d9
 
-def build_day1_full_history_hourly(
-    ifs9km_day1_path: Path,
-    ifs025_day1_path: Path,
-) -> pd.DataFrame:
-    """拼接全周期 Day-1 真实预报序列：2025-10-01 前用 0.25° Day-1，2025-10-01 起全部用 9 km Day-1。
-
-    注：全部 6 折 CV 验证窗（2025-12 起）与 36 天 Holdout 均 100% 处于 9 km Day-1 覆盖期内。
-    """
-    d9 = build_ifs9km_day1_filled_hourly(ifs9km_day1_path, ifs025_day1_path)
-    d25 = load_external_ifs_hourly(ifs025_day1_path).copy()
-    if "sf" in d25.columns:
-        d25["sf"] = d25["sf"].fillna(0.0)
-    d25["is_ifs025_fallback"] = True
-    pre = d25.loc[d25.index < d9.index.min()]
+    if "sf" in d25_full.columns:
+        d25_full["sf"] = d25_full["sf"].fillna(0.0)
+    d25_full["is_ifs025_fallback"] = True
+    pre = d25_full.loc[d25_full.index < d9.index.min()]
     out = pd.concat([pre, d9], axis=0).sort_index()
     out.index.name = "timestamp"
     return out
@@ -205,12 +173,12 @@ def align_hourly_weather_to_15min(
             if sp_med > 2000.0
             else (df_h["sp"] / 10.0 if sp_med > 200.0 else df_h["sp"])
         )
-    for col in ("rh", "ws10m", "tcc", "ssrd", "ssr", "tp", "sf"):
+    for col in ("rh", "ws10m", "tcc", "ssrd", "tp", "sf"):
         if col in df_h.columns:
             work[col] = pd.to_numeric(df_h[col], errors="coerce")
 
-    flux_cols = [c for c in ("ssrd", "ssr", "tp", "sf") if c in work.columns]
-    state_cols = [c for c in ("t2m_c", "sp_kpa", "rh", "ws10m", "tcc") if c in work.columns]
+    flux_cols = [c for c in FLUX_COLS if c in work.columns]
+    state_cols = [c for c in STATE_COLS if c in work.columns]
 
     # 2) 按物理属性分别做相位偏移线性插值（通量 -37.5m，状态量 -30.0m）
     flux_lin = _interp_shifted(work, flux_cols, flux_shift_min, target_grid)
@@ -249,8 +217,6 @@ def align_hourly_weather_to_15min(
     out.index.name = "timestamp"
     out["ssrd_kt"] = ssrd_kt.astype("float32")
     out["ssrd_lin"] = flux_lin["ssrd"].clip(lower=0.0).astype("float32")
-    if "ssr" in flux_lin.columns:
-        out["ssr_lin"] = flux_lin["ssr"].clip(lower=0.0).astype("float32")
     out["kt_ec"] = kt_ec.astype("float32")
     out["tp_lin"] = flux_lin["tp"].clip(lower=0.0).astype("float32") if "tp" in flux_lin else np.float32(0.0)
     out["sf_lin"] = flux_lin["sf"].clip(lower=0.0).astype("float32") if "sf" in flux_lin else np.float32(0.0)
@@ -266,8 +232,6 @@ def align_hourly_weather_to_15min(
 
     out["is_ec_weather_available"] = out["t2m_c"].notna()
     out["is_ec_ssrd_missing"] = out["ssrd_kt"].isna()
-    if "ssr_lin" in out.columns:
-        out["is_ec_ssr_missing"] = out["ssr_lin"].isna()
     if "is_ifs025_fallback" in df_h.columns:
         fb = df_h["is_ifs025_fallback"].reindex(target_grid, method="ffill").fillna(False)
         out["is_ifs025_fallback"] = fb.astype(bool)
@@ -279,14 +243,25 @@ def clean_env_sensor_csv(
     master_grid: pd.DatetimeIndex,
     shift_min: float = -15.0,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """清洗场站环境传感器 CSV 并前移 -15 min（右对齐转左对齐）归档，用于离线热岛偏置标定。
+    """清洗场站环境传感器 CSV 并前移 -15 min（右对齐转左对齐），仅用于离线标定园区白天热岛温差。
 
     清洗规则：
-      1. 彻底丢弃 82.7% 坏死锁死的 humidity 列；
+      1. 清理末尾多余空列并丢弃 82.7% 坏死锁死的 humidity 列；
       2. 剔除 Modbus 寄存器溢出尖峰：温度限幅 [-15, 50]°C，气压限幅 [95, 106] kPa；
       3. 标记 2000 W/m² 硬件量程饱和点。
     """
-    sen_raw = load_clean_raw_csv(path)
+    sen_raw = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+    sen_raw = sen_raw.drop(columns=[c for c in sen_raw.columns if c.startswith("Unnamed:")])
+    for c in sen_raw.columns:
+        if c != "timestamp":
+            sen_raw[c] = pd.to_numeric(sen_raw[c].astype(str).str.strip(), errors="coerce")
+    sen_raw["timestamp"] = pd.to_datetime(sen_raw["timestamp"].astype(str).str.strip())
+    sen_raw = (
+        sen_raw.sort_values("timestamp")
+        .drop_duplicates("timestamp", keep="last")
+        .set_index("timestamp")
+    )
+
     sen_clean = sen_raw.drop(columns=[c for c in ("humidity",) if c in sen_raw.columns]).copy()
 
     n_temp_bad = int((sen_clean["temperature"].notna() & ~sen_clean["temperature"].between(-15, 50)).sum())

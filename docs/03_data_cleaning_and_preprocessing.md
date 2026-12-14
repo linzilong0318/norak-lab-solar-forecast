@@ -5,7 +5,7 @@
 > - **核心代码**：[`src/norak_solar/weather.py`](../src/norak_solar/weather.py)、[`src/norak_solar/capacity.py`](../src/norak_solar/capacity.py)、[`src/norak_solar/config.py`](../src/norak_solar/config.py)。
 > - **配套 Notebook**：[`notebooks/03_data_cleaning_and_preprocessing.ipynb`](../notebooks/03_data_cleaning_and_preprocessing.ipynb)（产出 `fig10 ~ fig13` 及全套 `.csv` 资产）。
 > - **回归防线**：[`tests/test_alignment.py`](../tests/test_alignment.py) & [`tests/test_causality.py`](../tests/test_causality.py)。
-> - **下游衔接**：导出的双气象建模基表（`modeling_base_15min.csv` 与 `modeling_base_day1_15min.csv`）直接输入 [`docs/04_evaluation_and_baselines_plan.md`](04_evaluation_and_baselines_plan.md)。
+> - **下游衔接**：导出的双气象建模基表（`dataset_15min_day0_initial.csv` 与 `dataset_15min_day1_forecast.csv`）直接输入 [`docs/04_evaluation_and_baselines_plan.md`](04_evaluation_and_baselines_plan.md)。
 
 ---
 
@@ -26,7 +26,7 @@
    $$t + 7.5\text{ min} = H - 30.0\text{ min} \quad \Longrightarrow \quad t = H - 37.5\text{ min}$$
 2. **气温/气压/风速/云量等状态量（`t2m, sp, rh, ws10m, tcc`）**：结合清洗后的场站实测气温与气压做双变量相位扫描，在 **`-30.0 min`** 处同步达到相关系数峰值（气温 `r = 0.9856`，气压 `r = 0.9939`）。
 3. **场站环境传感器**：原始时间戳为右端点标注 `(t - 15m, t]`（中点 `t - 7.5 min`），整体前移 **`-15.0 min`** 即转为左端点标注 `[t, t + 15m)`。
-4. **`pvlib` 天文几何基准**：直接在精确坐标 `(31.024458°N, 121.154053°E)` 的每个格子中点 **`t + 7.5 min`** 计算太阳高度角 `solar_elevation`、方位角 `solar_azimuth`、天顶角 `solar_zenith` 与 Ineichen 理论晴空水平总辐照 `cs_ghi`，实测与基准机 `停车场南-3号` 太阳正午误差仅 `-0.45 分钟`。
+4. **`pvlib` 天文几何基准**：直接在精确坐标 `(31.024458°N, 121.154053°E)` 的每个格子中点 **`t + 7.5 min`** 计算太阳高度角 `solar_elevation`、方位角 `solar_azimuth` 与 Ineichen 理论晴空水平总辐照 `cs_ghi`（天文表仅保留这 3 个下游真正使用的量 + `is_daytime_astro`），实测与基准机 `停车场南-3号` 太阳正午误差仅 `-0.45 分钟`。
 
 ### 1.3 晴空指数 $k_t$ 物理升频插值公式（`ssrd` 1h → 15min）
 
@@ -49,7 +49,7 @@
 ### 1.4 场站环境传感器口径核验与微气候标定
 
 - **辐射口径不兼容证实**：对齐后晴天正午 `Sensor_total_solar_radiation / ssrd_kt` 中位数高达 `1.620×`（且存在 `2000 W/m²` 饱和截断），证明传感器辐射与 EC `ssrd` 标定完全不同，**不可混用**；
-- **清洗与热岛常值标定**：丢弃损坏的湿度列，过滤温度超限 `[-15, 50] °C`（505 条）与气压超限 `[95, 106] kPa`（432 条），前移 `-15 min` 归档至 `data/interim/env_sensor_15min_aligned.csv`，并标定园区相对 ECMWF IFS 9 km 的 **白天热岛温差常数 `+2.08 °C`**（全天 `+2.14 °C`），写入 `config.yaml` 供 Faiman 组件背板温度计算使用。
+- **清洗与热岛常值标定**：丢弃损坏的湿度列，过滤温度超限 `[-15, 50] °C`（505 条）与气压超限 `[95, 106] kPa`（432 条），前移 `-15 min` 后仅在内存中使用（不再落盘冗余中间表），并标定园区相对 ECMWF IFS 9 km 的 **白天热岛温差常数 `+2.08 °C`**（全天 `+2.14 °C`），写入 `config.yaml` 供 Faiman 组件温度代理特征使用。
 
 ---
 
@@ -59,11 +59,16 @@
 
 我们设计了完全基于底层直流电气遥测的 **Channel A 严格因果硬件状态追踪体系**（所有当日 $d$ 估计仅允许使用 **`<= d - 1`** 日的历史遥测，杜绝任何 `.bfill()` 或未来前瞻，由 [`tests/test_causality.py`](../tests/test_causality.py) 逐比特锁死）。
 
-### 2.1 楼顶 `10×` 电流采集 Bug 自动修复
+### 2.1 楼顶 `10×` 电流采集 Bug 自动修复（按自然日因果判定）
 
-在加载楼顶 1/2/3 号逆变器 1 分钟原始数据时，调用 `fix_rooftop_10x_current_bug()` 自动扫描全部 24 路 `PV1~PV24 电流(A)`：单条正常组串物理电流上限 < 25 A，凡检测出 `> 35.0 A` 的连续起止时间窗，自动将该窗内（含阴天时段）全部 24 路电流统一除以 `10.0`：
-- **`楼顶-2号`**：自动修复 `2026-04-23 10:26:23 ~ 2026-06-12 11:09:23`（整窗 `68,748` 行），最大电流 `184.5 A → 18.45 A`；
-- **`楼顶-3号`**：自动修复 `2026-04-23 10:27:23 ~ 2026-06-12 11:09:23`（整窗 `68,689` 行），最大电流 `185.2 A → 18.52 A`。
+在加载楼顶 1/2/3 号逆变器 1 分钟原始数据时，调用 `fix_rooftop_10x_current_bug()` 扫描全部 24 路 `PV1~PV24 电流(A)`。全站历史**正常**单串电流最大值仅 `17.6 / 18.5 / 18.0 A`（楼顶-1/2/3），而 10× 故障期即使阴雨天单日峰值也有 `27~33 A`，因此以 **`25 A`** 为单日判据：
+
+- **按自然日独立判定**：当日任意通道最大电流 `> 25 A`，则当日全部 24 路电流统一除以 `10.0`。判定只依赖当天自身数据，**不需要知道故障窗何时结束**，因此线上按日增量更新时与离线 100% 一致（早期版本用整段 `bug_start ~ bug_end` 窗口，线上拿不到未来 `bug_end`，已废弃）；
+- **`楼顶-2号`**：`2026-04-23 ~ 2026-06-12` 共 `51` 个故障日，最大电流 `184.5 A → 18.45 A`；
+- **`楼顶-3号`**：`2026-04-23 ~ 2026-06-12` 共 `51` 个故障日，最大电流 `185.2 A → 18.52 A`。
+
+> [!NOTE]
+> 按日判定的已知代价：故障起止当天（`04-23` 上午 10:26 前、`06-12` 11:10 后）本来正常的小电流也会被一并 ÷10。这些时段电流很小或处于早晚，仅影响当日个别分钟的 `sum_pv_current_a`；Channel A 的组串当量使用 `10:00~13:59` 的 P90，对这两天的影响已在拓扑重置审计中核查，可忽略。
 
 ### 2.2 温度补偿母线电压 $V_{25^\circ\text{C}}$ 与主动限功率识别
 
@@ -135,29 +140,29 @@ $$V_{25^\circ\text{C}}(t) = V_{\max}(t) + 2.2 \cdot \big(T_{2m}(t) - 25.0\big)$$
 
 所有产出表均采用 **UTF-8 with BOM (`.csv`)** 落盘，可直接用 Excel、VS Code 或 `norak_solar.read_table()` 打开查验：
 
-### 4.1 中间对齐表（`data/interim/`）
+### 4.1 单源中间表（`data/interim/`，4 张互不耦合）
 
-| 文件名 | 大小 | 说明 |
+天文、天气、逆变器各自独立保存，只在最终输出时才按 `timestamp` 合并：
+
+| 文件名 | 维度 | 说明 |
 | :--- | :---: | :--- |
-| `weather_ifs9km_day0_15min_aligned.csv` | 5.2 MB | ECMWF IFS 9 km Day-0（0~6h）15 分钟对齐表（仅含 `tcc`，无分层云与直散列） |
-| `weather_ifs9km_day1_15min_aligned.csv` | 4.8 MB | ECMWF IFS 9 km Day-1（~24h，含 17 天非辐射补缺标记）15 分钟对齐表 |
-| `weather_day1_full_15min_aligned.csv` | 5.6 MB | 全周期 Day-1 预报拼接表（`2025-10-01` 起 100% 为原生 9 km，前期由 `ifs025_day1` 衔接） |
-| `ec_weather_15min_aligned.csv` | 6.7 MB | 原始观测表 15 分钟对齐对照归档 |
-| `env_sensor_15min_aligned.csv` | 4.6 MB | 清洗剔极值并前移 `-15 min` 的场站传感器归档 |
+| `astro_15min.csv` | `67,104 × 5` | 纯天文：`solar_elevation`、`solar_azimuth`、`cs_ghi`、`is_daytime_astro` |
+| `weather_day1_15min.csv` | `67,104 × 14` | 纯 Day-1 真实预报（`2025-10-01` 起为原生 9 km，其前及 17 天非辐射缺口由 0.25° 衔接，含 `is_ifs025_fallback` 标志） |
+| `weather_day0_15min.csv` | `67,104 × 13` | 纯 Day-0 近端初始场（9 km，0~6h） |
+| `inverters_15min.csv` | `360,192 × 38` | 7 台活跃机干净功率、直流遥测、因果装机/削顶与三档质量掩码 |
 
-### 4.2 最终建模基表（`data/processed/`）
+### 4.2 最终产物（`data/processed/`，只放下游必用的表）
 
-| 文件名 | 维度 / 大小 | 用途说明 |
+| 文件名 | 维度 | 用途说明 |
 | :--- | :---: | :--- |
-| `astro_15min_clean.csv` | `67,104 × 8` (+时间索引, 5.3 MB) | 精确坐标 `t + 7.5 min` 天文与晴空辐射基准表 |
-| `weather_astro_15min_clean.csv` | `67,104 × 20` (+时间索引, 9.2 MB) | 精确天文 + `ifs9km_day0` 气象融合表 |
-| `daily_station_health_and_capacity.csv` | `3,752 × 30` (866 KB) | 每日每台机 Channel A 因果容量 `c_eff_channel_a_kw`、削顶 `p_clip_channel_a_kw` 与 `topo_segment_id` |
-| `inverters_15min_clean.csv` | `360,192 × 38` (101 MB) | 7 台活跃机干净功率、遥测、因果装机与三档质量掩码 |
-| **`modeling_base_15min.csv`** | **`360,192 × 58` (146 MB)** | **Day-0 近端气象建模基表**（覆盖至 `2026-11-30` 无尾部缺失） |
-| **`modeling_base_day1_15min.csv`** | **`360,192 × 59` (148 MB)** | **Day-1 真实预报主评测与建模基表**（第 4~7 阶段唯一主榜输入） |
-| `cleaning_metadata.json` | 2.1 KB | 本阶段全部清洗策略、10× Bug 审计与微气候热岛偏置（`+2.078 °C`）机器可读摘要 |
+| **`dataset_15min_day1_forecast.csv`** | **`360,192 × 55`** | **主建模与主评测宽表**：逆变器 + 天文 + **Day-1 真实预报**（第 4~7 阶段唯一主榜输入） |
+| **`dataset_15min_day0_initial.csv`** | **`360,192 × 54`** | **近端对照宽表**：逆变器 + 天文 + **Day-0 初始场**（量化预报时效退化、第 6 阶段领域适配） |
+| `station_daily_capacity.csv` | `3,752 × 29` | 每日每台机 Channel A 因果容量 `c_eff_channel_a_kw`、削顶 `p_clip_channel_a_kw` 与 `topo_segment_id` |
+| `cleaning_metadata.json` | — | 清洗策略、10× Bug 审计与微气候热岛偏置（`+2.078 °C`）机器可读摘要 |
 
-#### 主建模基表核心字段分组速查
+> 命名规则：`dataset_<粒度>_<气象来源>.csv`，气象来源写在文件名里（`day1_forecast` = 提前约 24h 的真实预报；`day0_initial` = 0~6h 近实况初始场），避免把近端对照表误认为主表。
+
+#### 最终宽表核心字段分组速查
 
 | 字段分组 | 核心列名 |
 | :--- | :--- |
@@ -165,7 +170,7 @@ $$V_{25^\circ\text{C}}(t) = V_{\max}(t) + 2.2 \cdot \big(T_{2m}(t) - 25.0\big)$$
 | **功率与采样质量** | `active_power_kw`, `power_norm`, `n_raw_samples` |
 | **Channel A 遥测与因果装机** | `pv_input_power_kw`, `sum_pv_current_a`, `dc_ac_eff`, `pv_max_v`, `pv_max_v_25c`, `pv1/2_v`, `pv1/2_i`, `mppt1/2_kw`, `topo_segment_id`, `eff_string_eq_causal`, `active_string_count_causal`, `c_eff_channel_a_kw`, `p_clip_channel_a_kw`, `is_curtailment_regime_causal` |
 | **三档质量与异常掩码** | `is_night`, `is_raw_missing`, `is_night_zero_filled`, `is_fault_status`, `is_rooftop_gateway_outage`, `is_site_outage`, `is_abnormal_zero_day`, `is_curtailed_point`, `is_valid_train`, `is_valid_eval_net`, `is_valid_eval_all` |
-| **精确天文基准** | `solar_elevation`, `solar_azimuth`, `solar_zenith`, `airmass_relative`, `cs_ghi`, `cs_dni`, `cs_dhi`, `is_daytime_astro` |
+| **精确天文基准** | `solar_elevation`, `solar_azimuth`, `cs_ghi`, `is_daytime_astro` |
 | **商业白名单气象** | `ssrd_kt`, `ssrd_lin`, `kt_ec`, `tp_lin`, `sf_lin`, `t2m_c`, `sp_kpa`, `rh`, `ws10m`, `tcc`, `is_ec_weather_available`, `is_ec_ssrd_missing`（Day-1 表额外含 `is_ifs025_fallback`） |
 
 ---
