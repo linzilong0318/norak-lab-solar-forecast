@@ -156,3 +156,42 @@ def test_csv_utf8_sig_roundtrip_preserves_chinese_and_datetimes(tmp_path):
     loaded_idx = read_table(idx_csv, index_col="timestamp")
     assert isinstance(loaded_idx.index, pd.DatetimeIndex)
     assert loaded_idx.index.equals(idx_df.index)
+
+
+def test_weather_alignment_blocks_overnight_kt_cross_day_leak():
+    """回归测试（P0-3）：篡改次日全天辐照不得通过 kt_h 跨夜线性插值泄漏并改变前一日日落 ssrd_kt。"""
+    grid = build_master_grid("2026-06-15 00:00:00", "2026-06-16 23:45:00")
+    astro = compute_astro_table(grid, latitude=31.024458, longitude=121.154053)
+    hourly_idx = pd.date_range("2026-06-15 00:00:00", "2026-06-17 01:00:00", freq="1h")
+    cs_ext = compute_astro_table(
+        build_master_grid("2026-06-14 23:00:00", "2026-06-17 01:45:00"),
+        latitude=31.024458,
+        longitude=121.154053,
+    )["cs_ghi"]
+    ssrd_h = cs_ext.rolling(4, min_periods=4).mean().shift(1).reindex(hourly_idx)
+
+    base_h = pd.DataFrame(
+        {"t2m": 298.15, "sp": 101325.0, "rh": 0.6, "ws10m": 3.0, "tcc": 0.1, "tp": 0.0, "sf": 0.0, "ssrd": ssrd_h.values},
+        index=hourly_idx,
+    )
+    mut_h = base_h.copy()
+    # 将次日 06-16 全部辐照置零（模拟极端阴雨日）
+    mut_h.loc["2026-06-16 00:00":"2026-06-17 00:00", "ssrd"] = 0.0
+
+    al_base = align_hourly_weather_to_15min(base_h, astro)
+    al_mut = align_hourly_weather_to_15min(mut_h, astro)
+
+    day1_sunset = slice("2026-06-15 16:00:00", "2026-06-15 20:00:00")
+    np.testing.assert_allclose(
+        al_base.loc[day1_sunset, "ssrd_kt"].to_numpy(),
+        al_mut.loc[day1_sunset, "ssrd_kt"].to_numpy(),
+        atol=0.0,
+        rtol=0.0,
+    )
+    # 全 06-15 日内所有 96 个 15min 点必须逐比特一致
+    np.testing.assert_allclose(
+        al_base.loc["2026-06-15", "ssrd_kt"].to_numpy(),
+        al_mut.loc["2026-06-15", "ssrd_kt"].to_numpy(),
+        atol=0.0,
+        rtol=0.0,
+    )

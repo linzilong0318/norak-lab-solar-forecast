@@ -180,9 +180,11 @@ def compute_station_metrics(
 
     night_zero_rate = float(np.mean(y_pred[is_night] == 0.0) * 100.0) if is_night.any() else 100.0
 
-    # 日电量 MAPE：过滤极低发电量的暴雨/停机日（低于中位数 10%），防止分母趋近于 0 失真
+    # 日电量 MAPE：过滤极低发电量的暴雨/停机日（低于中位数 10%），防止分母趋近于 0 失真；
+    # 多步滚动表按 (date, horizon_h) 分组，避免同一目标日被多起报步长重复叠加
     if "date" in sub.columns:
-        d_agg = sub.groupby("date").agg(y_sum=(target_col, "sum"), p_sum=(pred_col, "sum"))
+        grp_e = ["date", "horizon_h"] if "horizon_h" in sub.columns else ["date"]
+        d_agg = sub.groupby(grp_e).agg(y_sum=(target_col, "sum"), p_sum=(pred_col, "sum"))
         thr = 0.10 * float(d_agg["y_sum"].median()) if len(d_agg) > 0 else 0.0
         d_ok = d_agg[d_agg["y_sum"] >= max(thr, 1.0)]
         daily_energy_mape = (
@@ -193,10 +195,15 @@ def compute_station_metrics(
     else:
         daily_energy_mape = np.nan
 
-    # 相邻 15 分钟爬坡误差 MAE：仅在时间戳严格相差 15 分钟的连续点上计算
+    # 相邻 15 分钟爬坡误差 MAE：多起报滚动表必须在同一 issue_time 预测轨迹内计算相邻 15 分钟差分
     if "timestamp" in sub.columns and len(sub) > 1:
-        sub_s = sub.sort_values("timestamp")
-        dt_ok = sub_s["timestamp"].diff() == pd.Timedelta(minutes=15)
+        if "issue_time" in sub.columns:
+            sub_s = sub.sort_values(["issue_time", "timestamp"])
+            same_origin = sub_s["issue_time"].eq(sub_s["issue_time"].shift(1))
+            dt_ok = same_origin & (sub_s["timestamp"].diff() == pd.Timedelta(minutes=15))
+        else:
+            sub_s = sub.sort_values("timestamp")
+            dt_ok = sub_s["timestamp"].diff() == pd.Timedelta(minutes=15)
         dy_t = sub_s[target_col].diff()[dt_ok]
         dy_p = sub_s[pred_col].diff()[dt_ok]
         ramp_mae = float(np.mean(np.abs(dy_p - dy_t))) if len(dy_t) > 0 else np.nan
@@ -258,23 +265,39 @@ def evaluate_predictions(
         "min_night_zero_pct": float(per_station["night_zero_pct"].min()),
     }
 
-    # 全厂并网汇总层（仅保留 7 台逆变器均无缺失的共同时间戳）
-    ts_counts = df.dropna(subset=[pred_col, target_col]).groupby("timestamp")["station_id"].nunique()
-    common_ts = ts_counts[ts_counts == n_expected_site_stations].index
-    if len(common_ts) > 0:
-        site_df = (
-            df[df["timestamp"].isin(common_ts)]
-            .groupby("timestamp", as_index=False)
-            .agg(
-                active_power_kw=(target_col, "sum"),
-                pred_kw=(pred_col, "sum"),
-                rated_kw=("rated_kw", "sum"),
-                c_eff_channel_a_kw=("c_eff_channel_a_kw", "sum"),
-                p_clip_channel_a_kw=("p_clip_channel_a_kw", "sum"),
-                solar_elevation=("solar_elevation", "first"),
-                date=("date", "first"),
-            )
-        )
+    # 全厂并网汇总层（仅保留 n_expected_site_stations 台逆变器同时有效的共同键）
+    # 关键修复（P0-2）：对含 issue_time / horizon_h 的多步滚动评测表，必须按 (issue_time, timestamp) 或
+    # (horizon_h, timestamp) 分组求和，严禁跨不同起报时刻合并同一目标 timestamp 导致装机翻 K 倍与 RMSE 集合虚高！
+    valid_df = df.dropna(subset=[pred_col, target_col])
+    if "issue_time" in valid_df.columns:
+        site_grp_cols = ["issue_time", "timestamp"]
+    elif "horizon_h" in valid_df.columns:
+        site_grp_cols = ["horizon_h", "timestamp"]
+    else:
+        site_grp_cols = ["timestamp"]
+
+    key_counts = valid_df.groupby(site_grp_cols)["station_id"].nunique()
+    common_keys = key_counts[key_counts == n_expected_site_stations].index
+    if len(common_keys) > 0:
+        if len(site_grp_cols) == 1:
+            site_src = valid_df[valid_df["timestamp"].isin(common_keys)]
+        else:
+            common_key_df = common_keys.to_frame(index=False)
+            site_src = valid_df.merge(common_key_df, on=site_grp_cols, how="inner")
+
+        agg_spec: dict[str, tuple[str, str]] = {
+            "active_power_kw": (target_col, "sum"),
+            "pred_kw": (pred_col, "sum"),
+            "rated_kw": ("rated_kw", "sum"),
+            "c_eff_channel_a_kw": ("c_eff_channel_a_kw", "sum"),
+            "p_clip_channel_a_kw": ("p_clip_channel_a_kw", "sum"),
+            "solar_elevation": ("solar_elevation", "first"),
+            "date": ("date", "first"),
+        }
+        if "horizon_h" in site_src.columns and "horizon_h" not in site_grp_cols:
+            agg_spec["horizon_h"] = ("horizon_h", "first")
+
+        site_df = site_src.groupby(site_grp_cols, as_index=False).agg(**agg_spec)
         site_m = compute_station_metrics(
             site_df,
             pred_col="pred_kw",
@@ -282,7 +305,7 @@ def evaluate_predictions(
             denominator_mode=denominator_mode,
             daytime_elevation_deg=daytime_elevation_deg,
         )
-        summary["site_n_common_ts"] = float(len(common_ts))
+        summary["site_n_common_ts"] = float(len(common_keys))
         summary["site_acc_full_pct"] = float(site_m["acc_full_pct"])
         summary["site_acc_day_pct"] = float(site_m["acc_day_pct"])
     else:
@@ -318,16 +341,31 @@ def paired_daily_bootstrap(
     sub["se_a"] = (sub[pred_a_col] - sub[target_col]) ** 2
     sub["se_b"] = (sub[pred_b_col] - sub[target_col]) ** 2
 
-    # 预先按 (date, station_id) 聚合平方误差和与样本数，使 1000 次日级重采样可全矩阵向量化计算
-    st_denoms = {
-        st: resolve_denominator(g, denominator_mode) for st, g in sub.groupby("station_id", sort=True)
-    }
+    # 预先按 (date, station_id) 聚合平方误差和、样本数与分母和，使 1000 次日级重采样可全矩阵向量化计算
+    # 当 denominator_mode 为 effective_kw / online_kw 时同步重采样分母均值，避免固定静态分母低估方差
+    if denominator_mode == "rated_kw":
+        sub["_denom_row"] = sub["rated_kw"].to_numpy(dtype="float64")
+    elif denominator_mode == "effective_kw":
+        sub["_denom_row"] = sub["c_eff_channel_a_kw"].to_numpy(dtype="float64")
+    elif denominator_mode == "online_kw":
+        sub["_denom_row"] = np.minimum(
+            sub["c_eff_channel_a_kw"].to_numpy(dtype="float64"),
+            sub["p_clip_channel_a_kw"].to_numpy(dtype="float64"),
+        )
+    else:
+        raise ValueError(f"未知的准确率分母模式 denominator_mode: {denominator_mode!r}")
+
     daily_st = (
         sub.groupby(["date", "station_id"], as_index=False)
-        .agg(se_a=("se_a", "sum"), se_b=("se_b", "sum"), n=("se_a", "size"))
+        .agg(
+            se_a=("se_a", "sum"),
+            se_b=("se_b", "sum"),
+            n=("se_a", "size"),
+            denom_sum=("_denom_row", "sum"),
+        )
     )
     dates = np.array(sorted(daily_st["date"].unique()))
-    stations = sorted(st_denoms.keys())
+    stations = sorted(daily_st["station_id"].unique())
     date_to_i = {d: idx for idx, d in enumerate(dates)}
     st_to_j = {s: idx for idx, s in enumerate(stations)}
 
@@ -335,7 +373,7 @@ def paired_daily_bootstrap(
     se_a_mat = np.zeros((D, S), dtype="float64")
     se_b_mat = np.zeros((D, S), dtype="float64")
     n_mat = np.zeros((D, S), dtype="float64")
-    denom_vec = np.array([st_denoms[s] for s in stations], dtype="float64")
+    denom_sum_mat = np.zeros((D, S), dtype="float64")
 
     for row in daily_st.itertuples(index=False):
         i = date_to_i[row.date]
@@ -343,14 +381,18 @@ def paired_daily_bootstrap(
         se_a_mat[i, j] = row.se_a
         se_b_mat[i, j] = row.se_b
         n_mat[i, j] = row.n
+        denom_sum_mat[i, j] = row.denom_sum
 
-    def mean_acc(se_sum: np.ndarray, n_sum: np.ndarray) -> float:
+    def mean_acc(se_sum: np.ndarray, n_sum: np.ndarray, d_sum: np.ndarray) -> float:
         ok = n_sum > 0
         rmse = np.sqrt(se_sum[ok] / n_sum[ok])
-        return float(np.mean((1.0 - rmse / denom_vec[ok]) * 100.0))
+        denom = np.maximum(d_sum[ok] / n_sum[ok], 1e-6)
+        return float(np.mean((1.0 - rmse / denom) * 100.0))
 
-    obs_delta = mean_acc(se_b_mat.sum(axis=0), n_mat.sum(axis=0)) - mean_acc(
-        se_a_mat.sum(axis=0), n_mat.sum(axis=0)
+    n_tot = n_mat.sum(axis=0)
+    d_tot = denom_sum_mat.sum(axis=0)
+    obs_delta = mean_acc(se_b_mat.sum(axis=0), n_tot, d_tot) - mean_acc(
+        se_a_mat.sum(axis=0), n_tot, d_tot
     )
 
     rng = np.random.default_rng(seed)
@@ -358,7 +400,10 @@ def paired_daily_bootstrap(
     for b in range(n_boot):
         idx = rng.integers(0, D, size=D)
         n_sum = n_mat[idx].sum(axis=0)
-        deltas[b] = mean_acc(se_b_mat[idx].sum(axis=0), n_sum) - mean_acc(se_a_mat[idx].sum(axis=0), n_sum)
+        d_sum = denom_sum_mat[idx].sum(axis=0)
+        deltas[b] = mean_acc(se_b_mat[idx].sum(axis=0), n_sum, d_sum) - mean_acc(
+            se_a_mat[idx].sum(axis=0), n_sum, d_sum
+        )
 
     ci_low, ci_high = np.percentile(deltas, [2.5, 97.5])
     return {
@@ -378,6 +423,7 @@ def evaluate_rolling_4h_buckets(
     target_col: str = "active_power_kw",
     denominator_mode: str = "rated_kw",
     daytime_elevation_deg: float = 0.0,
+    n_expected_site_stations: int = 7,
 ) -> pd.DataFrame:
     """按配置的预见期分桶（如 15min / 30min / 1h / 2h / 4h / all_4h）评测 4h 滚动 16 步预测精度。"""
     rows = []
@@ -391,6 +437,7 @@ def evaluate_rolling_4h_buckets(
             target_col=target_col,
             denominator_mode=denominator_mode,
             daytime_elevation_deg=daytime_elevation_deg,
+            n_expected_site_stations=n_expected_site_stations,
         )
         rows.append({"bucket": bname, "h_min": h_lo, "h_max": h_hi, **summ})
     return pd.DataFrame(rows)
@@ -429,20 +476,23 @@ def predict_b0_24h_persistence(
 
     流程：
     1. 计算历史有效点观测晴空出力比 :math:`k_{t,\\text{obs}}(t) = \\text{clip}(y_{\\text{norm}}(t) / (\\text{cs\\_ghi}(t)/1000),\\; 0, 1.3)`；
-    2. 将昨日同时刻（严格后移 96 步 = 24 小时）的 :math:`k_{t,\\text{obs}}(t-24\\text{h})` 外推到今日理论晴空辐照；
-    3. 若昨日缺测，则最多向前沿用 3 天（``limit=96*3``），仍缺失则回退至华东晴空均值 ``0.65``；
+    2. 严格按 ``(station_id, 日内时刻 HH:MM)`` 向后平移 1 天（昨日同时刻），将 :math:`k_{t,\\text{obs}}(t-24\\text{h})` 外推到今日理论晴空辐照；
+    3. 若昨日同时刻缺测，则在同一日内时刻序列上最多向前沿用 3 天（``limit=3``），杜绝跨昼夜错位填充，仍缺失则回退至华东晴空均值 ``0.65``；
     4. 经四步物理后处理还原为功率。
     """
     tmp = df[["station_id", "timestamp", "power_norm", "cs_ghi", "is_valid_eval_net"]].copy()
+    valid_net = tmp["is_valid_eval_net"].astype("boolean").fillna(False).to_numpy(dtype=bool)
     tmp["kt_obs"] = np.where(
-        tmp["is_valid_eval_net"] & (tmp["cs_ghi"] >= 30.0),
+        valid_net & (tmp["cs_ghi"] >= 30.0),
         (tmp["power_norm"] / (tmp["cs_ghi"] / 1000.0)).clip(0.0, 1.3),
         np.nan,
     )
+    ts_dt = pd.to_datetime(tmp["timestamp"])
+    tmp["_tod_min"] = ts_dt.dt.hour * 60 + ts_dt.dt.minute
     tmp = tmp.sort_values(["station_id", "timestamp"])
-    # 按逆变器分组向后平移 96 步（24 小时），仅使用历史观测，绝不看未来
-    kt_prev = tmp.groupby("station_id")["kt_obs"].shift(96)
-    kt_prev = kt_prev.groupby(tmp["station_id"]).ffill(limit=96 * 3).fillna(0.65)
+    # 按 (逆变器, 日内同时刻) 向后平移 1 天并最多向前沿用 3 天同时刻，严禁跨时刻把前日傍晚填进次日清晨
+    kt_prev = tmp.groupby(["station_id", "_tod_min"], sort=False)["kt_obs"].shift(1)
+    kt_prev = kt_prev.groupby([tmp["station_id"], tmp["_tod_min"]], sort=False).ffill(limit=3).fillna(0.65)
     tmp["y_norm_b0"] = kt_prev * (tmp["cs_ghi"] / 1000.0)
     y_norm_aligned = tmp["y_norm_b0"].reindex(df.index).to_numpy(dtype="float64")
     return postprocess_power(
@@ -498,7 +548,8 @@ def build_rolling_4h_eval_frame(
     )
     for flag_col in ("is_raw_missing", "is_fault_status", "is_curtailed_point", "is_rooftop_gateway_outage"):
         if flag_col in sub.columns:
-            obs_usable = obs_usable & (~sub[flag_col].fillna(False))
+            flag_b = sub[flag_col].astype("boolean").fillna(False).to_numpy(dtype=bool)
+            obs_usable = obs_usable & (~flag_b)
     sub["kt_obs_rt"] = np.where(
         obs_usable,
         np.clip(sub["power_norm"] / (sub["cs_ghi"] / 1000.0), 0.0, 1.25),

@@ -963,16 +963,84 @@ def predict_24h_bundle(
     if not apply_postprocess:
         return y_norm_total, None
 
+    c_eff = (
+        df["c_eff_eval_kw"]
+        if "c_eff_eval_kw" in df.columns
+        else (df["c_eff_issue_causal_kw"] if "c_eff_issue_causal_kw" in df.columns else df["c_eff_channel_a_kw"])
+    )
+    p_clip = (
+        df["p_clip_eval_kw"]
+        if "p_clip_eval_kw" in df.columns
+        else (df["p_clip_issue_causal_kw"] if "p_clip_issue_causal_kw" in df.columns else df["p_clip_channel_a_kw"])
+    )
     pred_kw = postprocess_power(
         y_norm_total,
-        df["c_eff_channel_a_kw"],
-        df["p_clip_channel_a_kw"],
+        c_eff,
+        p_clip,
         df["rated_kw"],
         df["solar_elevation"],
         daytime_elevation_deg=float(bundle["postprocess"]["daytime_elevation_deg"]),
         upper_ratio=float(bundle["postprocess"]["upper_ratio"]),
     )
     return y_norm_total, pred_kw
+
+
+def evaluate_24h_cross_midnight_capacity(
+    eval_df: pd.DataFrame,
+    daily_cap_df: pd.DataFrame,
+    y_norm_col: str = "y_norm_pred",
+    pred_same_day_col: str = "pred_kw",
+    denominator_mode: str = "rated_kw",
+    daytime_elevation_deg: float = 0.0,
+    upper_ratio: float = 1.15,
+    n_expected_site_stations: int = 7,
+) -> dict[str, Any]:
+    """量化 24h 滚动预测跨午夜起报（``issue_date = target_date - 1``，即仅用 ``<= d-2`` 容量）的因果敏感度。
+
+    场景说明：当第 ``d-1`` 日白天/傍晚触发 24h 滚动预测次日 ``d`` 时，``d-1`` 日遥测尚未结算完成，
+    严格因果只能使用 ``issue_date = d-1`` 对应的历史容量（依赖 ``<= d-2``）。本函数将其与同日起报
+    （``<= d-1``）做并排对照，公开暴露硬件拓扑变点日（如楼顶-3 增容）上的跨午夜容量延迟影响。
+    """
+    from .capacity import attach_issue_date_causal_capacity
+
+    work = eval_df.copy()
+    work["_cross_midnight_issue_time"] = pd.to_datetime(work["date"]) - pd.Timedelta(days=1)
+    work = attach_issue_date_causal_capacity(work, daily_cap_df, issue_time_col="_cross_midnight_issue_time")
+    c_eff_lag1 = work["c_eff_issue_causal_kw"].fillna(work["c_eff_channel_a_kw"])
+    p_clip_lag1 = work["p_clip_issue_causal_kw"].fillna(work["p_clip_channel_a_kw"])
+
+    work["pred_kw_cross_midnight"] = postprocess_power(
+        work[y_norm_col],
+        c_eff_lag1,
+        p_clip_lag1,
+        work["rated_kw"],
+        work["solar_elevation"],
+        daytime_elevation_deg=daytime_elevation_deg,
+        upper_ratio=upper_ratio,
+    ).astype("float32")
+
+    ps_same, summ_same = evaluate_predictions(
+        work,
+        pred_col=pred_same_day_col,
+        denominator_mode=denominator_mode,
+        daytime_elevation_deg=daytime_elevation_deg,
+        n_expected_site_stations=n_expected_site_stations,
+    )
+    ps_cross, summ_cross = evaluate_predictions(
+        work,
+        pred_col="pred_kw_cross_midnight",
+        denominator_mode=denominator_mode,
+        daytime_elevation_deg=daytime_elevation_deg,
+        n_expected_site_stations=n_expected_site_stations,
+    )
+    return {
+        "same_day_summary": summ_same,
+        "cross_midnight_summary": summ_cross,
+        "delta_equal_acc_day_pp": float(summ_cross["equal_acc_day_pct"] - summ_same["equal_acc_day_pct"]),
+        "delta_site_acc_day_pp": float(summ_cross["site_acc_day_pct"] - summ_same["site_acc_day_pct"]),
+        "per_station_same_day": ps_same,
+        "per_station_cross_midnight": ps_cross,
+    }
 
 
 def save_model_24h_registry(
@@ -1178,16 +1246,27 @@ def compute_oof_permutation_importance(
     for fold_name, grp in oof_df.groupby("fold", sort=False):
         day_g = grp[~grp["is_night"]].reset_index(drop=True)
         X_base = day_g[feature_cols].copy()
-        cat_info = {}
-        for c in feature_cols:
+        mdl = models[(fold_name, "ALL")]
+        booster = getattr(mdl, "booster_", None)
+        booster_cats = getattr(booster, "pandas_categorical", None) if booster is not None else None
+        cat_cols_in_order = [
+            c
+            for c in feature_cols
             if (
                 X_base[c].dtype == "object"
                 or str(X_base[c].dtype) in ("string", "str")
                 or isinstance(X_base[c].dtype, pd.CategoricalDtype)
-            ):
-                dt = pd.CategoricalDtype(categories=sorted(oof_df[c].dropna().astype(str).unique()))
-                X_base[c] = X_base[c].astype(str).astype(dt)
-                cat_info[c] = dt
+            )
+        ]
+        cat_info = {}
+        for idx_c, c in enumerate(cat_cols_in_order):
+            if booster_cats is not None and len(booster_cats) == len(cat_cols_in_order):
+                cats = [str(v) for v in booster_cats[idx_c]]
+            else:
+                cats = sorted(oof_df[c].dropna().astype(str).unique())
+            dt = pd.CategoricalDtype(categories=cats)
+            X_base[c] = X_base[c].astype(str).astype(dt)
+            cat_info[c] = dt
         st_slices = []
         for _, sg in day_g.groupby("station_id", sort=True):
             st_slices.append((sg.index.to_numpy(), resolve_denominator(sg, denominator_mode)))

@@ -96,12 +96,13 @@ def compute_faiman_cell_temp(
     irradiance_wm2: np.ndarray,
     t2m_c: np.ndarray,
     ws10m: np.ndarray,
-    microclimate_bias_c: float = 2.08,
+    microclimate_bias_c: float = 2.06,
 ) -> np.ndarray:
     """基于 pvlib Faiman 传热公式构造组件温度代理特征（保证不低于环境气温）。
 
     说明：在无组件背板实测温度与散热系数标定时，本输出仅作为供树模型学习的单调非线性物理交互特征，
-    不直接作为刚性物理预测公式。``microclimate_bias_c`` 为离线场站温度传感器标定的白天微气候热岛偏置 (+2.08 °C)。
+    不直接作为刚性物理预测公式。``microclimate_bias_c`` 为离线场站温度传感器在非 Holdout 期
+    （``<= 2026-10-25``）标定的白天微气候热岛偏置 (+2.06 °C)。
     """
     t_air = np.asarray(t2m_c, dtype="float64") + microclimate_bias_c
     ws = np.clip(np.asarray(ws10m, dtype="float64"), 0.0, 30.0)
@@ -112,14 +113,17 @@ def compute_faiman_cell_temp(
 
 def add_24h_static_and_context_features(
     df: pd.DataFrame,
-    microclimate_bias_c: float = 2.08,
+    microclimate_bias_c: float = 2.06,
+    require_context_buffer: bool = False,
 ) -> pd.DataFrame:
     """为 24h 模型主面板构造 F1 水平面物理特征、F2 预报上下文特征及 F3 静态/季节特征。
 
-    无泄漏说明：
+    无泄漏与网格安全说明：
     - F2 中的前后滑窗与爬坡特征仅对气象预报序列（``ssrd_kt, kt_ec, tcc``）计算，**绝不触碰目标功率**。
-    - 线上 15 分钟滚动推理时，输入气象预报需覆盖 ``[t0 - 3h, t0 + 27h]``（结合本地近 4h 预报缓存与
-      商业 EC HRES 未来 28h+ 推送），使对称窗（±1h / ±2h / ±3h）在线上 100% 因果可得。
+    - 强制先将气象时间戳对齐到严格等步长 ``15min`` 连续时间轴再做 ``shift / rolling``，
+      彻底防范缺行导致按行偏移错位（如跳跨数小时或跨天）；边缘填充严格限定于首尾边界，不跨内部缺口外推。
+    - 当 ``require_context_buffer=True``（线上推理前置自检模式）时，强制校验输入气象跨度至少覆盖
+      ``>= 25`` 个 15 分钟格（6 小时）且无内部时间断档，否则抛出 ``ValueError``。
     """
     out = df.copy()
 
@@ -135,33 +139,67 @@ def add_24h_static_and_context_features(
         out["ssrd_kt"].to_numpy(dtype="float64") * (1.0 - 0.004 * (tc_ghi - 25.0))
     ).astype("float32")
 
-    # F2：先在去重排序后的全厂统一时间戳轴上计算一次气象上下文，再映射回 7 台逆变器面板（高效且避免错行）
+    # F2：先在去重排序后的严格等步长 15min 连续时间轴上计算一次气象上下文，再映射回各逆变器面板
     w_ts = (
         out[["timestamp", "ssrd_kt", "kt_ec", "tcc"]]
         .drop_duplicates("timestamp")
         .sort_values("timestamp")
         .set_index("timestamp")
     )
-    ctx = pd.DataFrame(index=w_ts.index)
-    # 1h/2h 前后滞后与超前辐照（边界用边缘值填充，避免首尾 NaN）
-    ctx["ssrd_kt_lag4"] = w_ts["ssrd_kt"].shift(4).bfill().astype("float32")
-    ctx["ssrd_kt_lead4"] = w_ts["ssrd_kt"].shift(-4).ffill().astype("float32")
-    ctx["ssrd_kt_lag8"] = w_ts["ssrd_kt"].shift(8).bfill().astype("float32")
-    ctx["ssrd_kt_lead8"] = w_ts["ssrd_kt"].shift(-8).ffill().astype("float32")
+    w_ts.index = pd.to_datetime(w_ts.index)
+
+    if len(w_ts) > 1:
+        full_15m_grid = pd.date_range(w_ts.index.min(), w_ts.index.max(), freq="15min", name="timestamp")
+        if require_context_buffer:
+            if len(full_15m_grid) < 25:
+                raise ValueError(
+                    f"线上 F2 上下文特征需要至少 25 步（6 小时）气象缓冲，当前仅 {len(full_15m_grid)} 步"
+                )
+            if len(w_ts) != len(full_15m_grid):
+                raise ValueError(
+                    f"输入气象时间戳存在 {len(full_15m_grid) - len(w_ts)} 个 15min 断档，不满足连续缓冲校验"
+                )
+        w_grid = w_ts.reindex(full_15m_grid)
+    else:
+        if require_context_buffer:
+            raise ValueError("线上 F2 上下文特征需要至少 25 步（6 小时）气象缓冲，当前不足 2 步")
+        w_grid = w_ts
+
+    def _edge_shift(series: pd.Series, periods: int) -> pd.Series:
+        """在规则 15min 网格上平移，并仅对首/尾边界 ``|periods|`` 格用边缘值补齐，绝不跨内部缺口错位填充。"""
+        shifted = series.shift(periods)
+        n = len(shifted)
+        k = min(abs(periods), n)
+        if k > 0 and periods > 0:
+            edge_val = series.iloc[:k].dropna()
+            if len(edge_val) > 0:
+                shifted.iloc[:k] = shifted.iloc[:k].fillna(float(edge_val.iloc[0]))
+        elif k > 0 and periods < 0:
+            edge_val = series.iloc[n - k :].dropna()
+            if len(edge_val) > 0:
+                shifted.iloc[n - k :] = shifted.iloc[n - k :].fillna(float(edge_val.iloc[-1]))
+        return shifted.astype("float32")
+
+    ctx = pd.DataFrame(index=w_grid.index)
+    # 1h/2h 前后滞后与超前辐照（严格按 15min 时间步平移，仅对首尾边界补齐）
+    ctx["ssrd_kt_lag4"] = _edge_shift(w_grid["ssrd_kt"], 4)
+    ctx["ssrd_kt_lead4"] = _edge_shift(w_grid["ssrd_kt"], -4)
+    ctx["ssrd_kt_lag8"] = _edge_shift(w_grid["ssrd_kt"], 8)
+    ctx["ssrd_kt_lead8"] = _edge_shift(w_grid["ssrd_kt"], -8)
     # 跨度 2 小时的预报辐照爬坡速率（上升为正，下降为负）
     ctx["ssrd_kt_ramp_2h"] = (ctx["ssrd_kt_lead4"] - ctx["ssrd_kt_lag4"]).astype("float32")
     # ±1 小时（9 步）对称滑窗：刻画局部晴空均值与碎云波动剧烈度
-    ctx["kt_ec_roll_mean_9"] = w_ts["kt_ec"].rolling(9, center=True, min_periods=1).mean().astype("float32")
-    ctx["kt_ec_roll_std_9"] = w_ts["kt_ec"].rolling(9, center=True, min_periods=1).std().fillna(0.0).astype("float32")
+    ctx["kt_ec_roll_mean_9"] = w_grid["kt_ec"].rolling(9, center=True, min_periods=1).mean().astype("float32")
+    ctx["kt_ec_roll_std_9"] = w_grid["kt_ec"].rolling(9, center=True, min_periods=1).std().fillna(0.0).astype("float32")
     # ±3 小时（25 步）对称滑窗：刻画半日尺度宏观天气型（全晴/阴雨/转晴）
-    ctx["kt_ec_roll_mean_25"] = w_ts["kt_ec"].rolling(25, center=True, min_periods=1).mean().astype("float32")
-    ctx["tcc_roll_mean_25"] = w_ts["tcc"].rolling(25, center=True, min_periods=1).mean().astype("float32")
+    ctx["kt_ec_roll_mean_25"] = w_grid["kt_ec"].rolling(25, center=True, min_periods=1).mean().astype("float32")
+    ctx["tcc_roll_mean_25"] = w_grid["tcc"].rolling(25, center=True, min_periods=1).mean().astype("float32")
 
+    ts_ser = pd.to_datetime(out["timestamp"])
     for col in ctx.columns:
-        out[col] = out["timestamp"].map(ctx[col])
+        out[col] = ts_ser.map(ctx[col])
 
     # F3：年积日与午后指示位（用于捕捉太阳轨迹季节变化及东西向遮挡不对称性）
-    ts_ser = pd.to_datetime(out["timestamp"])
     out["day_of_year"] = ts_ser.dt.day_of_year.astype("int16")
     out["is_afternoon"] = (out["solar_azimuth"] >= 180.0).astype("int8")
 

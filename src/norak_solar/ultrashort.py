@@ -195,7 +195,8 @@ def generate_continuous_24h_oof(
             sample_weight_tr=tr["_sample_weight"].to_numpy(dtype="float64"),
         )
 
-        yn1 = np.zeros(len(va_d1), dtype="float64")
+        # 仅对夜间点置 0.0；白天若存在气象/特征缺失则保留 NaN，严禁伪造 0.0 kW 基准预测
+        yn1 = np.where(va_d1["is_night"].to_numpy(dtype=bool), 0.0, np.nan)
         if day_m1.any():
             yn1[day_m1] = preds1
         p1_kw = postprocess_power(
@@ -208,7 +209,7 @@ def generate_continuous_24h_oof(
             upper_ratio=upper_ratio,
         )
 
-        yn0 = np.zeros(len(va_d0), dtype="float64")
+        yn0 = np.where(va_d0["is_night"].to_numpy(dtype=bool), 0.0, np.nan)
         if day_m0.any():
             x_va0 = _apply_categories(va_d0.loc[day_m0], feature_cols, cat_cats)
             yn0[day_m0] = np.asarray(mdl.predict(x_va0), dtype="float64")
@@ -280,7 +281,8 @@ def prepare_panel_with_rt_signals(
     )
     for flag_col in ("is_raw_missing", "is_fault_status", "is_curtailed_point", "is_rooftop_gateway_outage"):
         if flag_col in sub.columns:
-            obs_usable = obs_usable & (~sub[flag_col].fillna(False))
+            flag_b = sub[flag_col].astype("boolean").fillna(False).to_numpy(dtype=bool)
+            obs_usable = obs_usable & (~flag_b)
 
     # 实时残差使用严格因果的当日 power_norm = P / c_eff_channel_a_kw(d-1)
     y_norm_rt = sub["power_norm"].to_numpy(dtype="float64")
@@ -371,8 +373,13 @@ def build_rolling_4h_feature_frame(
     train_end_for_seg_cap: pd.Timestamp | None = None,
     daytime_elevation_deg: float = 0.0,
     upper_ratio: float = 1.15,
+    include_all_target_rows: bool = False,
 ) -> pd.DataFrame:
-    """展开 16 步（4h）严格因果滚动预测特征表，并同步附带 ``U0 (B0_4h)`` 与 ``U1 (24h 基座)`` 基准。"""
+    """展开 16 步（4h）严格因果滚动预测特征表，并同步附带 ``U0 (B0_4h)`` 与 ``U1 (24h 基座)`` 基准。
+
+    当 ``for_training=False`` 且 ``include_all_target_rows=True`` 时，保留 ``is_valid_eval_net=False``
+    的目标行（例如楼顶共享网关断联期白天行），专门用于离线验证无实时信号时的安全退化行为。
+    """
     d_start = pd.Timestamp(start_date).normalize()
     d_end = pd.Timestamp(end_date).normalize()
     pad_start = d_start - pd.Timedelta(days=1)
@@ -411,7 +418,10 @@ def build_rolling_4h_feature_frame(
                 & sub["y_norm_24h_base"].notna()
             )
         else:
-            mask = in_win & sub["is_valid_eval_net"] & sub["y_norm_24h_base"].notna()
+            if include_all_target_rows:
+                mask = in_win & sub["y_norm_24h_base"].notna()
+            else:
+                mask = in_win & sub["is_valid_eval_net"] & sub["y_norm_24h_base"].notna()
 
         if not mask.any():
             continue
@@ -691,8 +701,19 @@ def apply_4h_residual_to_power(
         delta = delta * taper
 
     y_norm_4h = df["y_base_target"].to_numpy(dtype="float64") + delta
-    c_eff = df["c_eff_eval_kw"] if "c_eff_eval_kw" in df.columns else df["c_eff_channel_a_kw"]
-    p_clip = df["p_clip_eval_kw"] if "p_clip_eval_kw" in df.columns else df["p_clip_channel_a_kw"]
+    if "c_eff_eval_kw" in df.columns:
+        c_eff = df["c_eff_eval_kw"]
+    elif "c_eff_issue_causal_kw" in df.columns:
+        c_eff = df["c_eff_issue_causal_kw"]
+    else:
+        c_eff = df["c_eff_channel_a_kw"]
+
+    if "p_clip_eval_kw" in df.columns:
+        p_clip = df["p_clip_eval_kw"]
+    elif "p_clip_issue_causal_kw" in df.columns:
+        p_clip = df["p_clip_issue_causal_kw"]
+    else:
+        p_clip = df["p_clip_channel_a_kw"]
     pred_kw = postprocess_power(
         y_norm_4h,
         c_eff,
@@ -716,6 +737,7 @@ def run_4h_cv(
     denominator_mode: str = "rated_kw",
     daytime_elevation_deg: float = 0.0,
     upper_ratio: float = 1.15,
+    tail_taper_start_h: int | None = None,
     extra_rt_panel_df: pd.DataFrame | None = None,
     max_estimators: int = 1200,
     early_stopping_rounds: int = 50,
@@ -793,9 +815,39 @@ def run_4h_cv(
             }
         )
 
-        d_raw, p_raw = predict_u2_exp_decay(va, u2_raw_p, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
-        d_self, p_self = predict_u2_exp_decay(va, u2_self_p, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
-        d_u2, p_u2 = predict_u2_exp_decay(va, u2_p, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
+        d_raw, p_raw = predict_u2_exp_decay(
+            va,
+            u2_raw_p,
+            daytime_elevation_deg=daytime_elevation_deg,
+            upper_ratio=upper_ratio,
+            tail_taper_start_h=tail_taper_start_h,
+            horizon_steps=horizon_steps,
+        )
+        d_self, p_self = predict_u2_exp_decay(
+            va,
+            u2_self_p,
+            daytime_elevation_deg=daytime_elevation_deg,
+            upper_ratio=upper_ratio,
+            tail_taper_start_h=tail_taper_start_h,
+            horizon_steps=horizon_steps,
+        )
+        d_u2, p_u2 = predict_u2_exp_decay(
+            va,
+            u2_p,
+            daytime_elevation_deg=daytime_elevation_deg,
+            upper_ratio=upper_ratio,
+            tail_taper_start_h=tail_taper_start_h,
+            horizon_steps=horizon_steps,
+        )
+        # U3_hybrid 的先验特征 u2_delta_prior 必须使用未收尾的原始 U2 残差，收尾仅在最终后处理施加一次
+        d_u2_untapered, _ = predict_u2_exp_decay(
+            va,
+            u2_p,
+            daytime_elevation_deg=daytime_elevation_deg,
+            upper_ratio=upper_ratio,
+            tail_taper_start_h=None,
+            horizon_steps=horizon_steps,
+        )
         va["delta_u2_raw"] = d_raw
         va["pred_u2_raw"] = p_raw
         va["delta_u2_self"] = d_self
@@ -809,7 +861,7 @@ def run_4h_cv(
             u2_p["alpha"] * np.exp(-tr["horizon_h"].to_numpy(dtype="float64") / u2_p["tau_steps"]) * e_tr
         ).astype("float32")
         tr["u3_hyb_target"] = (tr["resid_target"] - tr["u2_delta_prior"]).astype("float32")
-        va["u2_delta_prior"] = d_u2
+        va["u2_delta_prior"] = d_u2_untapered
 
         # 2) 准备辅助验证集（Day-0）
         va_active_m = (~va["is_night"].to_numpy(dtype=bool)) & va["has_any_rt_signal"].to_numpy(dtype=bool)
@@ -828,10 +880,25 @@ def run_4h_cv(
                 upper_ratio=upper_ratio,
             )
             extra_va["fold"] = f.name
-            ed_u2, ep_u2 = predict_u2_exp_decay(extra_va, u2_p, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
+            ed_u2, ep_u2 = predict_u2_exp_decay(
+                extra_va,
+                u2_p,
+                daytime_elevation_deg=daytime_elevation_deg,
+                upper_ratio=upper_ratio,
+                tail_taper_start_h=tail_taper_start_h,
+                horizon_steps=horizon_steps,
+            )
+            ed_u2_untapered, _ = predict_u2_exp_decay(
+                extra_va,
+                u2_p,
+                daytime_elevation_deg=daytime_elevation_deg,
+                upper_ratio=upper_ratio,
+                tail_taper_start_h=None,
+                horizon_steps=horizon_steps,
+            )
             extra_va["delta_u2"] = ed_u2
             extra_va["pred_u2"] = ep_u2
-            extra_va["u2_delta_prior"] = ed_u2
+            extra_va["u2_delta_prior"] = ed_u2_untapered
             extra_active_m = (~extra_va["is_night"].to_numpy(dtype=bool)) & extra_va["has_any_rt_signal"].to_numpy(dtype=bool)
             if extra_active_m.any():
                 extra_slices = [extra_va.loc[extra_active_m]]
@@ -853,7 +920,14 @@ def run_4h_cv(
 
         raw_dir_full = np.zeros(len(va), dtype="float64")
         raw_dir_full[va_active_m] = raw_dir_act
-        d_dir, p_dir = apply_4h_residual_to_power(va, raw_dir_full, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
+        d_dir, p_dir = apply_4h_residual_to_power(
+            va,
+            raw_dir_full,
+            daytime_elevation_deg=daytime_elevation_deg,
+            upper_ratio=upper_ratio,
+            tail_taper_start_h=tail_taper_start_h,
+            horizon_steps=horizon_steps,
+        )
         va["delta_u3_direct"] = d_dir
         va["pred_u3_direct"] = p_dir
 
@@ -874,7 +948,14 @@ def run_4h_cv(
 
         raw_hyb_full = va["u2_delta_prior"].to_numpy(dtype="float64").copy()
         raw_hyb_full[va_active_m] = raw_hyb_full[va_active_m] + raw_hyb_act
-        d_hyb, p_hyb = apply_4h_residual_to_power(va, raw_hyb_full, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
+        d_hyb, p_hyb = apply_4h_residual_to_power(
+            va,
+            raw_hyb_full,
+            daytime_elevation_deg=daytime_elevation_deg,
+            upper_ratio=upper_ratio,
+            tail_taper_start_h=tail_taper_start_h,
+            horizon_steps=horizon_steps,
+        )
         va["delta_u3_hybrid"] = d_hyb
         va["pred_u3_hybrid"] = p_hyb
         oof_parts.append(va)
@@ -887,8 +968,22 @@ def run_4h_cv(
                 edir_full[extra_active_m] = np.asarray(mdl_dir.predict(x_ed), dtype="float64")
                 x_eh = _apply_categories(extra_va.loc[extra_active_m], hyb_cols, cat_h)
                 ehyb_full[extra_active_m] = ehyb_full[extra_active_m] + np.asarray(mdl_hyb.predict(x_eh), dtype="float64")
-            ed_dir, ep_dir = apply_4h_residual_to_power(extra_va, edir_full, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
-            ed_hyb, ep_hyb = apply_4h_residual_to_power(extra_va, ehyb_full, daytime_elevation_deg=daytime_elevation_deg, upper_ratio=upper_ratio)
+            ed_dir, ep_dir = apply_4h_residual_to_power(
+                extra_va,
+                edir_full,
+                daytime_elevation_deg=daytime_elevation_deg,
+                upper_ratio=upper_ratio,
+                tail_taper_start_h=tail_taper_start_h,
+                horizon_steps=horizon_steps,
+            )
+            ed_hyb, ep_hyb = apply_4h_residual_to_power(
+                extra_va,
+                ehyb_full,
+                daytime_elevation_deg=daytime_elevation_deg,
+                upper_ratio=upper_ratio,
+                tail_taper_start_h=tail_taper_start_h,
+                horizon_steps=horizon_steps,
+            )
             extra_va["delta_u3_direct"] = ed_dir
             extra_va["pred_u3_direct"] = ep_dir
             extra_va["delta_u3_hybrid"] = ed_hyb
@@ -1076,26 +1171,36 @@ def predict_4h_bundle(
     taper_h = bundle.get("tail_taper_start_h")
     h_steps = int(bundle.get("horizon_steps", 16))
 
-    d_u2, p_u2 = predict_u2_exp_decay(
-        rolling_df,
-        bundle["u2_params"],
-        daytime_elevation_deg=day_deg,
-        upper_ratio=up_ratio,
-        tail_taper_start_h=taper_h,
-        horizon_steps=h_steps,
-    )
     if use_mode == "u2":
-        return d_u2, p_u2
+        return predict_u2_exp_decay(
+            rolling_df,
+            bundle["u2_params"],
+            daytime_elevation_deg=day_deg,
+            upper_ratio=up_ratio,
+            tail_taper_start_h=taper_h,
+            horizon_steps=h_steps,
+        )
 
     if bundle.get("u3_model") is None:
         raise ValueError(f"当前 4h 模型包未包含 U3 模型，无法以 mode={use_mode!r} 推理")
 
+    # 关键修复（P1-4）：构造 U3_hybrid 输入特征 u2_delta_prior 与残差基底时严禁提前施加末步收尾，
+    # 确保训练/推理分布 100% 一致，且余弦收尾权重仅在最终 apply_4h_residual_to_power 施加一次
+    d_u2_raw, _ = predict_u2_exp_decay(
+        rolling_df,
+        bundle["u2_params"],
+        daytime_elevation_deg=day_deg,
+        upper_ratio=up_ratio,
+        tail_taper_start_h=None,
+        horizon_steps=h_steps,
+    )
+
     df_in = rolling_df.copy()
     if "u2_delta_prior" in bundle["feature_cols"] and "u2_delta_prior" not in df_in.columns:
-        df_in["u2_delta_prior"] = d_u2
+        df_in["u2_delta_prior"] = d_u2_raw
 
     active_m = (~df_in["is_night"].to_numpy(dtype=bool)) & df_in["has_any_rt_signal"].to_numpy(dtype=bool)
-    raw_delta = d_u2.astype("float64").copy() if use_mode == "u3_hybrid" else np.zeros(len(df_in), dtype="float64")
+    raw_delta = d_u2_raw.astype("float64").copy() if use_mode == "u3_hybrid" else np.zeros(len(df_in), dtype="float64")
     if active_m.any():
         x_act = _apply_categories(
             df_in.loc[active_m],

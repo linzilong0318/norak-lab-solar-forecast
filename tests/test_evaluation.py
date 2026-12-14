@@ -111,3 +111,60 @@ def test_monthly_blocked_folds_and_rolling_4h_buckets():
     b = evaluate_rolling_4h_buckets(rdf, "pred_kw", {"15min": [1, 1], "4h": [9, 16]})
     assert len(b) == 2
     assert b.loc[0, "equal_acc_day_pct"] > b.loc[1, "equal_acc_day_pct"]
+
+
+def test_multi_horizon_site_aggregation_preserves_rated_kw_and_monotonicity():
+    """回归测试（P0-2）：多步滚动分桶全厂汇总必须按 (issue_time, timestamp) 分组，严禁跨起报时刻合并造成虚高。"""
+    # 构造 2 台站（30 + 120 = 150 kW）在连续 20 个时刻上的 16 步滚动预测；
+    # 误差随步长 h 单调递增，且对奇偶 h 施加相反符号——若错误按 timestamp 跨步长求和会导致正负抵消与虚高！
+    timestamps = pd.date_range("2026-06-01 09:00", periods=24, freq="15min")
+    rows = []
+    for st, rkw in [("停车场南-3号光伏", 30.0), ("楼顶-1号光伏", 120.0)]:
+        for ts in timestamps:
+            for h in range(1, 17):
+                issue_time = ts - pd.Timedelta(minutes=15 * (h - 1))
+                sign = 1.0 if (h % 2 == 1) else -1.0
+                err = sign * (0.01 * h) * rkw
+                rows.append(
+                    {
+                        "station_id": st,
+                        "timestamp": ts,
+                        "date": ts.normalize(),
+                        "issue_time": issue_time,
+                        "horizon_h": np.int16(h),
+                        "rated_kw": rkw,
+                        "c_eff_channel_a_kw": rkw * 0.8,
+                        "p_clip_channel_a_kw": rkw * 1.15,
+                        "solar_elevation": 55.0,
+                        "active_power_kw": 0.5 * rkw,
+                        "pred_kw": 0.5 * rkw + err,
+                    }
+                )
+    rdf = pd.DataFrame(rows)
+    buckets = {"15min": [1, 1], "1h": [1, 4], "2h": [5, 8], "4h": [9, 16], "all_4h": [1, 16]}
+    res = evaluate_rolling_4h_buckets(rdf, "pred_kw", buckets, n_expected_site_stations=2)
+
+    # 1) 每个 (issue_time, timestamp) 对都应保留为独立全厂样本（1h 有 4*24=96 条，而非 24 条）
+    assert res.loc[res["bucket"] == "15min", "site_n_common_ts"].iloc[0] == 24.0
+    assert res.loc[res["bucket"] == "1h", "site_n_common_ts"].iloc[0] == 96.0
+    assert res.loc[res["bucket"] == "all_4h", "site_n_common_ts"].iloc[0] == 384.0
+
+    # 2) 全厂白天准确率必须与解析值 (1 - rms(0.01*h)) * 100 精确一致，且随预见期严格单调递减
+    expected_15m = (1.0 - 0.01) * 100.0
+    expected_1h = (1.0 - float(np.sqrt(np.mean((0.01 * np.arange(1, 5)) ** 2)))) * 100.0
+    expected_4h = (1.0 - float(np.sqrt(np.mean((0.01 * np.arange(9, 17)) ** 2)))) * 100.0
+    assert np.isclose(res.loc[res["bucket"] == "15min", "site_acc_day_pct"].iloc[0], expected_15m, atol=1e-6)
+    assert np.isclose(res.loc[res["bucket"] == "1h", "site_acc_day_pct"].iloc[0], expected_1h, atol=1e-6)
+    assert np.isclose(res.loc[res["bucket"] == "4h", "site_acc_day_pct"].iloc[0], expected_4h, atol=1e-6)
+    assert (
+        res.loc[res["bucket"] == "15min", "site_acc_day_pct"].iloc[0]
+        > res.loc[res["bucket"] == "1h", "site_acc_day_pct"].iloc[0]
+        > res.loc[res["bucket"] == "2h", "site_acc_day_pct"].iloc[0]
+        > res.loc[res["bucket"] == "4h", "site_acc_day_pct"].iloc[0]
+    )
+
+    # 3) 验证 paired_daily_bootstrap 在 effective_kw 模式下动态重采样可变分母无报错且保持精确点估计
+    rdf_boot = rdf[rdf["horizon_h"] == 1].copy()
+    rdf_boot["pred_b"] = rdf_boot["active_power_kw"] + 0.005 * rdf_boot["rated_kw"]
+    boot_eff = paired_daily_bootstrap(rdf_boot, "pred_kw", "pred_b", denominator_mode="effective_kw", n_boot=50, seed=1)
+    assert boot_eff["delta_acc_pp"] > 0.0

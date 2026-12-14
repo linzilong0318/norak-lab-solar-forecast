@@ -17,11 +17,17 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-# 各型号逆变器已知故障/非正常运行状态枚举值
+# 各型号逆变器已知故障与正午异常待机/自检状态枚举值
 FAULT_CODES = {"故障", "1", "5", "1536"}
+STANDBY_CODES = {"待机", "自检"}
 # 冷启动第 0 日无历史遥测时的纯物理常数先验（杜绝向未来偷看）
 DEFAULT_KW_PER_STRING = 7.5
 DEFAULT_PARKING_PRIOR_KW = 21.0
+
+
+def _as_bool_series(s: pd.Series, fill: bool = False) -> pd.Series:
+    """将可能含缺失值或 object 类型的布尔列安全转换为严格 numpy bool，避免 pandas 3.x ``~object`` 静默失效。"""
+    return pd.Series(s.astype("boolean").fillna(fill).to_numpy(dtype=bool), index=s.index, dtype=bool)
 
 
 def fix_rooftop_10x_current_bug(
@@ -105,13 +111,15 @@ def load_and_clean_inverters(
                 pd.to_numeric(df["有功功率(W)"], errors="coerce") / 1000.0
             ).clip(lower=0.0)
 
-        # 3) 解析逆变器运行状态（楼顶-3 无状态列，默认非故障）
+        # 3) 解析逆变器运行状态（楼顶-3 无状态列，默认非故障；同步记录待机/自检占比用于识别正午异常待机）
         status_col = "运行状态" if "运行状态" in df.columns else ("逆变器状态" if "逆变器状态" in df.columns else None)
         if status_col is not None:
             st_str = df[status_col].astype(str).str.strip()
             df["is_fault_raw"] = st_str.isin(FAULT_CODES).astype("float32")
+            df["is_standby_raw"] = st_str.isin(STANDBY_CODES).astype("float32")
         else:
             df["is_fault_raw"] = np.float32(0.0)
+            df["is_standby_raw"] = np.float32(0.0)
 
         # 4) 分机型提取通道 A 底层直流遥测
         is_rooftop = area_group == "楼顶"
@@ -129,17 +137,26 @@ def load_and_clean_inverters(
             for col in ("pv_max_v", "pv1_v", "pv2_v", "pv1_i", "pv2_i", "mppt1_kw", "mppt2_kw"):
                 df[col] = np.nan
 
-            # 取每日正午 (10:00~13:59) 各路组串 P90 电流，以 Top-3 健康组串均值 ref_i 归一化求和
-            # 优点：自动按电流占比折算弱串（如楼顶-3 PV13 ≈ 1/3 串），且完全不受季节辐照度影响
+            # 取每日正午 (10:00~13:59) 各路组串 P90 电流，以有效活跃串中位数 ref_i 归一化求和
+            # 优点：对单路双串并联（2×电流，如楼顶-2 2025-12-27）具备天然抗干扰能力，
+            #       自动按电流占比折算弱串（如楼顶-3 PV13 ≈ 1/3 串）与并联通道（上限 2.05 串），且完全不受季节辐照度影响
             mid_pv = pv_i_pos[(pv_i_pos.index.hour >= 10) & (pv_i_pos.index.hour <= 13)]
             daily_p90 = mid_pv.groupby(mid_pv.index.normalize()).quantile(0.90)
-            ref_i = daily_p90.apply(
-                lambda r: float(np.sort(r.dropna().values)[-3:].mean()) if len(r.dropna()) >= 3 else np.nan,
-                axis=1,
-            )
-            obs_str = ref_i >= 3.0
+
+            def _active_median_ref(row: pd.Series) -> float:
+                vals = row.dropna().to_numpy(dtype="float64")
+                if len(vals) < 3:
+                    return np.nan
+                max_v = float(np.max(vals))
+                act = vals[vals > max(0.8, 0.15 * max_v)]
+                if len(act) < 3:
+                    return np.nan
+                return float(np.median(act))
+
+            ref_i = daily_p90.apply(_active_median_ref, axis=1)
+            obs_str = ref_i >= 2.5
             active_cnt = daily_p90.gt(np.maximum(0.8, 0.15 * ref_i), axis=0).sum(axis=1).astype("float64")
-            eff_eq = daily_p90.div(ref_i, axis=0).clip(0.0, 1.15)
+            eff_eq = daily_p90.div(ref_i, axis=0).clip(0.0, 2.05)
             eff_eq = eff_eq.where(daily_p90.gt(np.maximum(0.5, 0.10 * ref_i), axis=0), 0.0).sum(axis=1)
             active_cnt = active_cnt.where(obs_str, np.nan)
             eff_eq = eff_eq.where(obs_str, np.nan)
@@ -195,6 +212,7 @@ def load_and_clean_inverters(
             "mppt1_kw",
             "mppt2_kw",
             "is_fault_raw",
+            "is_standby_raw",
         ]
         res = df[agg_cols].resample("15min", label="left", closed="left").mean()
         res["n_raw_samples"] = (
@@ -217,14 +235,18 @@ def load_and_clean_inverters(
             np.nan,
         )
 
-        # 6) 严格分离“夜间休眠补零”与“白天缺失/故障”：白天缺失绝不补零
+        # 6) 严格分离“夜间休眠补零”与“白天缺失/故障/正午异常待机”：白天缺失绝不补零
         is_night = el <= 0.0
         is_raw_missing = res["n_raw_samples"] == 0
-        res["is_night"] = is_night.values
-        res["is_raw_missing"] = is_raw_missing.values
-        res["is_night_zero_filled"] = (is_night & is_raw_missing).values
+        res["is_night"] = is_night.to_numpy(dtype=bool)
+        res["is_raw_missing"] = is_raw_missing.to_numpy(dtype=bool)
+        res["is_night_zero_filled"] = (is_night & is_raw_missing).to_numpy(dtype=bool)
         res.loc[is_night & is_raw_missing, "active_power_kw"] = 0.0
-        res["is_fault_status"] = ((~is_night) & (res["is_fault_raw"].fillna(0.0) > 0.5)).values
+        # 严格过滤白天任意部分故障 15 分钟格 (> 0.0) 以及高太阳高度角 (> 15°) 下的异常待机/自检 (> 50%)
+        is_any_fault = (~is_night) & (res["is_fault_raw"].fillna(0.0) > 0.0)
+        is_midday_standby = (el > 15.0) & (res["is_standby_raw"].fillna(0.0) > 0.5)
+        res["is_midday_standby"] = is_midday_standby.to_numpy(dtype=bool)
+        res["is_fault_status"] = (is_any_fault | is_midday_standby).to_numpy(dtype=bool)
 
         # 7) 停车场温度补偿直流电压判据：消除冬季低温引起的正常 MPP 电压自然抬升（-2.2 V/°C）
         if not is_rooftop:
@@ -263,6 +285,7 @@ def load_and_clean_inverters(
                 "night_zero_filled": int(res["is_night_zero_filled"].sum()),
                 "day_missing": int(((~res["is_night"]) & res["is_raw_missing"]).sum()),
                 "day_fault": int(res["is_fault_status"].sum()),
+                "day_midday_standby": int(res["is_midday_standby"].sum()),
                 "curtailed_points": int(res["is_curtailed_point"].sum()),
             }
         )
@@ -278,7 +301,8 @@ def load_and_clean_inverters(
         roof_gw_ts
     )
 
-    # 9) 自动识别单机异常零发电日（晴亮白天有效率 < 50% 或 P90 < 1.5% 额定）及全站同步停运日（>= 5 台同时异常）
+    # 9) 自动识别单机异常零发电日（晴亮白天有效观测存在但 P90 < 1.5% 额定）及全站同步停运日（>= 5 台同时异常）
+    #    注：与部分缺测解耦（不再因 present_ratio < 0.5 误杀正常部分缺测日；缺测时段已由 active_power_kw.notna() 逐点剔除）
     inv_panel["ssrd_kt_cal"] = inv_panel["timestamp"].map(weather_cal_df["ssrd_kt"])
     inv_panel["kt_ec_cal"] = inv_panel["timestamp"].map(weather_cal_df["kt_ec"])
     inv_panel["solar_elevation_cal"] = inv_panel["timestamp"].map(astro_df["solar_elevation"])
@@ -300,9 +324,10 @@ def load_and_clean_inverters(
         .reset_index()
     )
     day_perf["present_ratio"] = day_perf["n_present"] / day_perf["n_bright"]
-    day_perf["is_abnormal_zero_day"] = (day_perf["n_bright"] >= 8) & (
-        (day_perf["present_ratio"] < 0.5)
-        | (day_perf["p_p90"].fillna(0.0) < 0.015 * day_perf["rated_kw"])
+    day_perf["is_abnormal_zero_day"] = (
+        (day_perf["n_bright"] >= 8)
+        & (day_perf["n_present"] >= 1)
+        & (day_perf["p_p90"] < 0.015 * day_perf["rated_kw"])
     )
     site_zero = day_perf.groupby("date")["is_abnormal_zero_day"].agg(["sum", "count"])
     site_outage_dates = set(site_zero[(site_zero["count"] >= 5) & (site_zero["sum"] >= 5)].index)
@@ -312,8 +337,9 @@ def load_and_clean_inverters(
         on=["station_id", "date"],
         how="left",
     )
-    inv_panel["is_abnormal_zero_day"] = inv_panel["is_abnormal_zero_day"].fillna(False)
-    inv_panel["is_site_outage"] = inv_panel["date"].isin(site_outage_dates)
+    # 显式转换为纯 numpy bool，彻底修复 pandas 3.x 中 left-merge 后 object-dtype 布尔列取反失效 Bug
+    inv_panel["is_abnormal_zero_day"] = _as_bool_series(inv_panel["is_abnormal_zero_day"], fill=False)
+    inv_panel["is_site_outage"] = inv_panel["date"].isin(site_outage_dates).astype(bool)
 
     return inv_panel, daily_tel_all, bug_audit_records, station_summary
 
@@ -343,19 +369,26 @@ def estimate_channel_a_capacity(
     day_max_el = astro_df["solar_elevation"].groupby(astro_df.index.normalize()).max()
 
     # 仅在晴亮正午未削顶时段计算硬件容量日观测，避免阴雨天预报误差干扰硬件标定
+    is_night_b = _as_bool_series(inv_panel["is_night"], fill=False)
+    is_raw_miss_b = _as_bool_series(inv_panel["is_raw_missing"], fill=False)
+    is_fault_b = _as_bool_series(inv_panel["is_fault_status"], fill=False)
+    is_abn_zero_b = _as_bool_series(inv_panel["is_abnormal_zero_day"], fill=False)
+    is_site_out_b = _as_bool_series(inv_panel["is_site_outage"], fill=False)
+    is_curt_b = _as_bool_series(inv_panel["is_curtailed_point"], fill=False)
+
     mid_bright = (
-        (~inv_panel["is_night"])
+        (~is_night_b)
         & (inv_panel["solar_elevation_cal"] >= 25.0)
         & (inv_panel["ssrd_kt_cal"] >= 350.0)
         & (inv_panel["kt_ec_cal"] >= 0.55)
-        & (~inv_panel["is_raw_missing"])
-        & (~inv_panel["is_fault_status"])
-        & (~inv_panel["is_abnormal_zero_day"])
-        & (~inv_panel["is_site_outage"])
+        & (~is_raw_miss_b)
+        & (~is_fault_b)
+        & (~is_abn_zero_b)
+        & (~is_site_out_b)
         & (inv_panel["active_power_kw"] > 0.5)
     )
     nc = inv_panel.loc[
-        mid_bright & (~inv_panel["is_curtailed_point"]),
+        mid_bright & (~is_curt_b),
         [
             "station_id",
             "date",
@@ -393,9 +426,9 @@ def estimate_channel_a_capacity(
 
     # 统计每日温度补偿高压削顶占比及削顶期有功功率 P90（即当日削顶天花板）
     mid_obs_all = (
-        (~inv_panel["is_night"])
+        (~is_night_b)
         & (inv_panel["solar_elevation_cal"] > 15.0)
-        & (~inv_panel["is_raw_missing"])
+        & (~is_raw_miss_b)
         & (inv_panel["active_power_kw"] > 0.5)
     )
     daily_curt_ratio = (
@@ -405,7 +438,7 @@ def estimate_channel_a_capacity(
         .reset_index()
     )
     daily_curt = (
-        inv_panel.loc[mid_obs_all & inv_panel["is_curtailed_point"]]
+        inv_panel.loc[mid_obs_all & is_curt_b]
         .groupby(["station_id", "date"])
         .agg(
             n_curt_obs=("active_power_kw", "size"),
@@ -433,7 +466,7 @@ def estimate_channel_a_capacity(
         ddf = ddf.merge(daily_curt_ratio[daily_curt_ratio["station_id"] == st], on=["station_id", "date"], how="left")
         ddf = ddf.merge(daily_curt[daily_curt["station_id"] == st], on=["station_id", "date"], how="left")
 
-        ddf["telemetry_observable"] = ddf["telemetry_observable"].fillna(False)
+        ddf["telemetry_observable"] = _as_bool_series(ddf["telemetry_observable"], fill=False)
         ddf["curtail_v25_ratio"] = ddf["curtail_v25_ratio"].fillna(0.0)
         ddf["n_mid_obs"] = ddf["n_mid_obs"].fillna(0).astype(int)
         ddf["n_nc_obs"] = ddf["n_nc_obs"].fillna(0).astype(int)
@@ -441,7 +474,7 @@ def estimate_channel_a_capacity(
 
         n_days = len(ddf)
         if is_rooftop:
-            # === 楼顶 3 机：等效满流组串数 × 因果单串标准容量 ===
+            # === 楼顶 3 机：段内因果中位数等效组串数（2 日确认防单日伪尖峰）× 因果单串标准容量 ===
             prior_str = round(rated_kw * 0.72 / DEFAULT_KW_PER_STRING, 1)
             eff_causal = np.zeros(n_days, dtype="float64")
             act_causal = np.zeros(n_days, dtype="float64")
@@ -453,6 +486,10 @@ def estimate_channel_a_capacity(
             cur_act = float(round(prior_str))
             cur_seg = 0
             seg_anchor: float | None = None
+            seg_eff_hist: list[float] = []
+            seg_act_hist: list[float] = []
+            pending_eff: float | None = None
+            pending_act: float | None = None
             kw_hist_hi: list[float] = []
             kw_hist_all: list[float] = []
 
@@ -475,15 +512,43 @@ def estimate_channel_a_capacity(
                 row = ddf.iloc[i]
                 if pd.notna(row["eff_string_eq"]) and float(row["eff_string_eq"]) >= 1.0:
                     new_eff = float(row["eff_string_eq"])
+                    new_act = float(row["active_string_count"]) if pd.notna(row["active_string_count"]) else np.nan
                     if seg_anchor is None:
+                        seg_eff_hist = [new_eff]
                         seg_anchor = new_eff
+                        cur_eff = new_eff
+                        if np.isfinite(new_act):
+                            seg_act_hist = [new_act]
+                            cur_act = new_act
                     elif abs(new_eff - seg_anchor) >= 0.8:
-                        cur_seg += 1
-                        topo_reset[i] = True
-                        seg_anchor = new_eff
-                    cur_eff = new_eff
-                    if pd.notna(row["active_string_count"]):
-                        cur_act = float(row["active_string_count"])
+                        # 需连续 2 个可观测日处于同一新阶跃档位 (差值 < 1.2 串) 才确认拓扑变更，吸收单日瞬时毛刺
+                        if pending_eff is not None and abs(new_eff - pending_eff) < 1.2:
+                            cur_seg += 1
+                            topo_reset[i] = True
+                            seg_eff_hist = [pending_eff, new_eff]
+                            seg_anchor = float(np.median(seg_eff_hist))
+                            cur_eff = seg_anchor
+                            if pending_act is not None and np.isfinite(new_act):
+                                seg_act_hist = [pending_act, new_act]
+                                cur_act = float(np.median(seg_act_hist))
+                            elif np.isfinite(new_act):
+                                seg_act_hist = [new_act]
+                                cur_act = new_act
+                            pending_eff = None
+                            pending_act = None
+                        else:
+                            pending_eff = new_eff
+                            pending_act = new_act if np.isfinite(new_act) else None
+                    else:
+                        pending_eff = None
+                        pending_act = None
+                        seg_eff_hist.append(new_eff)
+                        seg_anchor = float(np.median(seg_eff_hist))
+                        cur_eff = seg_anchor
+                        if np.isfinite(new_act):
+                            seg_act_hist.append(new_act)
+                            cur_act = float(np.median(seg_act_hist))
+
                     if row["n_nc_obs"] >= 6 and pd.notna(row["c_ac_day_obs"]) and new_eff >= 2.0:
                         k_obs = float(row["c_ac_day_obs"]) / new_eff
                         if 3.0 <= k_obs <= 12.0:
@@ -609,7 +674,15 @@ def estimate_channel_a_capacity(
                     consec_sh = consec_sh + 1 if sh_shift else 0
                     consec_i = consec_i + 1 if i_shift else 0
 
-                    if consec_v >= 4 or consec_sh >= 4 or consec_i >= 5:
+                    # 新段初建期（< 5 个晴亮日）若发生 MPPT 通道投切剧变（如施工断开后重新并回，占比跳变 > 0.35），
+                    # 立即重新起段，避免短暂过渡日拉偏新段有效装机
+                    nascent_mppt_jump = (
+                        1 <= len(seg_sh) < 5
+                        and np.isfinite(sh_val)
+                        and abs(sh_val - float(np.median(seg_sh))) > 0.35
+                    )
+
+                    if consec_v >= 4 or consec_sh >= 4 or consec_i >= 5 or nascent_mppt_jump:
                         # 确认发生真实硬件拓扑变更，开启新硬件段并重置段内统计池
                         cur_seg += 1
                         topo_reset[i] = True
@@ -641,7 +714,9 @@ def estimate_channel_a_capacity(
             ddf["eff_string_eq_causal"] = np.nan
             ddf["active_string_count_causal"] = np.nan
             ddf["kw_per_str_causal"] = np.nan
-            ddf["c_eff_channel_a_kw"] = np.clip(c_eff, 1.0, unclipped_cap)
+            # 停车场有效容量下限保护 0.15 * rated_kw（30 kW 机最低 4.5 kW），防止单路施工过渡日导致分母塌陷
+            min_parking_c_eff = max(1.0, 0.15 * rated_kw)
+            ddf["c_eff_channel_a_kw"] = np.clip(c_eff, min_parking_c_eff, unclipped_cap)
             ddf["is_curtailment_regime_causal"] = is_curt
             ddf["p_clip_channel_a_kw"] = np.clip(p_clip, 1.0, unclipped_cap)
             ddf["topo_segment_id"] = seg_id
@@ -713,23 +788,29 @@ def build_quality_masks(panel: pd.DataFrame) -> pd.DataFrame:
     """
     out = panel.copy()
     ssrd_missing = (
-        out["is_ec_ssrd_missing"].fillna(True)
+        _as_bool_series(out["is_ec_ssrd_missing"], fill=True)
         if "is_ec_ssrd_missing" in out.columns
-        else out["ssrd_kt"].isna()
+        else out["ssrd_kt"].isna().astype(bool)
     )
+    fault_b = _as_bool_series(out["is_fault_status"], fill=False)
+    gw_out_b = _as_bool_series(out["is_rooftop_gateway_outage"], fill=False)
+    site_out_b = _as_bool_series(out["is_site_outage"], fill=False)
+    abn_zero_b = _as_bool_series(out["is_abnormal_zero_day"], fill=False)
+    curt_b = _as_bool_series(out["is_curtailed_point"], fill=False)
+
     base_non_missing = out["active_power_kw"].notna() & (~ssrd_missing)
     net_healthy = (
         base_non_missing
-        & (~out["is_fault_status"])
-        & (~out["is_rooftop_gateway_outage"])
-        & (~out["is_site_outage"])
-        & (~out["is_abnormal_zero_day"])
+        & (~fault_b)
+        & (~gw_out_b)
+        & (~site_out_b)
+        & (~abn_zero_b)
     )
-    out["is_valid_eval_all"] = base_non_missing
-    out["is_valid_eval_net"] = net_healthy
+    out["is_valid_eval_all"] = base_non_missing.to_numpy(dtype=bool)
+    out["is_valid_eval_net"] = net_healthy.to_numpy(dtype=bool)
     out["is_valid_train"] = (
         net_healthy
-        & (~out["is_curtailed_point"])
+        & (~curt_b)
         & (out["power_norm"].fillna(0.0) <= 1.8)
-    )
+    ).to_numpy(dtype=bool)
     return out

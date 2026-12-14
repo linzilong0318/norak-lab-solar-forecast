@@ -10,6 +10,7 @@ from norak_solar.features import add_24h_static_and_context_features, get_featur
 from norak_solar.modeling import (
     build_mixed_weather_train_df,
     compute_oof_permutation_importance,
+    evaluate_24h_cross_midnight_capacity,
     evaluate_oof_blend,
     load_model_24h_registry,
     make_temporal_inner_split,
@@ -258,3 +259,42 @@ def test_multibackend_cv_blend_and_registry_roundtrip(tmp_path):
     assert pred_before is not None and pred_after is not None
     assert np.allclose(pred_before, pred_after, atol=1e-5)
     assert np.all(pred_after[va_slice["is_night"].to_numpy()] == 0.0)
+
+
+def test_predict_24h_bundle_respects_issue_causal_cap_and_cross_midnight_helper():
+    """回归测试（P1/P2）：predict_24h_bundle 优先使用 c_eff_issue_causal_kw，且跨午夜敏感度助手精确量化滞后。"""
+    panel = _make_synthetic_panel(seed=31)
+    feats = get_feature_list(["F0", "F1"], include_station_id=True)
+    bundle = train_production_24h_model(
+        panel,
+        feats,
+        train_end="2026-06-05",
+        arch="M3",
+        components=[{"name": "lgb", "backend": "lgb", "weight": 1.0, "params": {"n_jobs": 1, "min_child_samples": 20}}],
+        max_estimators=50,
+        early_stopping_rounds=10,
+    )
+    va = panel[panel["date"] >= "2026-06-06"].copy()
+    yn, p_base = predict_24h_bundle(bundle, va)
+    assert p_base is not None
+
+    # 当传入 c_eff_issue_causal_kw（设为原值 0.5 倍）时，预测功率必须同步折半（未触碰削顶/上限）
+    va_causal = va.copy()
+    va_causal["c_eff_issue_causal_kw"] = va_causal["c_eff_channel_a_kw"] * 0.5
+    _, p_half = predict_24h_bundle(bundle, va_causal)
+    assert p_half is not None
+    day_m = (~va["is_night"].to_numpy()) & (p_base > 1.0)
+    assert np.allclose(p_half[day_m], p_base[day_m] * 0.5, rtol=1e-4)
+
+    # 验证跨午夜评估助手：在 6 月 10 日构造容量跳变，使跨午夜 (<= d-2) 与同日 (<= d-1) 产生非零差异
+    va["y_norm_pred"] = yn
+    va["pred_kw"] = p_base
+    daily_cap = (
+        panel[["station_id", "date", "c_eff_channel_a_kw", "p_clip_channel_a_kw"]]
+        .drop_duplicates()
+        .assign(is_curtailment_regime_causal=False)
+    )
+    daily_cap.loc[daily_cap["date"] == pd.Timestamp("2026-06-09"), "c_eff_channel_a_kw"] *= 0.8
+    cm = evaluate_24h_cross_midnight_capacity(va, daily_cap, n_expected_site_stations=4)
+    assert np.isfinite(cm["delta_equal_acc_day_pp"])
+    assert cm["delta_equal_acc_day_pp"] != 0.0

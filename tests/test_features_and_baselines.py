@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from norak_solar.evaluation import build_rolling_4h_eval_frame
+import pytest
+
+from norak_solar.evaluation import build_rolling_4h_eval_frame, predict_b0_24h_persistence
 from norak_solar.features import (
     CLEAN23_COLS,
     add_24h_static_and_context_features,
@@ -101,3 +103,65 @@ def test_rolling_4h_eval_strictly_uses_completed_obs_t0_minus_15m_without_intrad
     feat_df = add_24h_static_and_context_features(panel)
     assert feat_df["ssrd_kt_ramp_2h"].notna().all()
     assert feat_df["kt_ec_roll_std_9"].notna().all()
+
+
+def test_b0_24h_persistence_matches_same_time_of_day_never_crosses_night():
+    """回归测试（P1-5）：B0_24h 缺测前向填充必须沿用相同日内时刻 HH:MM，严禁把昨日日落填进今日日出。"""
+    grid = build_master_grid("2026-06-01 00:00:00", "2026-06-03 23:45:00")
+    astro = compute_astro_table(grid, latitude=31.024458, longitude=121.154053).reset_index()
+    astro["station_id"] = "停车场南-3号光伏"
+    astro["rated_kw"] = 30.0
+    astro["c_eff_channel_a_kw"] = 20.0
+    astro["p_clip_channel_a_kw"] = 34.5
+    astro["is_valid_eval_net"] = True
+
+    # 设定不同日内时刻的观测 kt：07:00 为 0.40，17:00 为 0.95，其余为 0.70
+    kt_true = np.full(len(astro), 0.70, dtype="float64")
+    is_0700 = (astro["timestamp"].dt.hour == 7) & (astro["timestamp"].dt.minute == 0)
+    is_1700 = (astro["timestamp"].dt.hour == 17) & (astro["timestamp"].dt.minute == 0)
+    kt_true[is_0700] = 0.40
+    kt_true[is_1700] = 0.95
+    # 第 2 天 07:00 缺测，但第 2 天 17:00 正常且观测 kt=0.20
+    d2_0700 = (astro["timestamp"] == pd.Timestamp("2026-06-02 07:00:00"))
+    d2_1700 = (astro["timestamp"] == pd.Timestamp("2026-06-02 17:00:00"))
+    astro.loc[d2_0700, "is_valid_eval_net"] = False
+    kt_true[d2_1700] = 0.20
+
+    astro["power_norm"] = np.where(astro["solar_elevation"] > 0.0, kt_true * (astro["cs_ghi"] / 1000.0), 0.0)
+    pred_b0 = predict_b0_24h_persistence(astro)
+
+    # 第 3 天 07:00 应回溯沿用第 1 天 07:00 的 kt=0.40，绝不能错用第 2 天 17:00 的 kt=0.20
+    idx_d3_0700 = astro.index[astro["timestamp"] == pd.Timestamp("2026-06-03 07:00:00")][0]
+    expected_kw = 0.40 * (float(astro.loc[idx_d3_0700, "cs_ghi"]) / 1000.0) * 20.0
+    assert np.isclose(pred_b0[idx_d3_0700], expected_kw, atol=1e-4)
+
+
+def test_context_features_regular_grid_alignment_and_buffer_check():
+    """回归测试（P2）：气象时间戳存在内部断档时，F2 滞后特征严禁跨断档错行；线上校验模式应拦截断档或过短缓冲。"""
+    grid = build_master_grid("2026-06-01 06:00:00", "2026-06-01 16:00:00")
+    astro = compute_astro_table(grid, latitude=31.024458, longitude=121.154053).reset_index()
+    astro["station_id"] = "楼顶-1号光伏"
+    astro["area_group"] = "楼顶"
+    astro["inverter_model"] = "rooftop_new_120kw"
+    astro["ssrd_kt"] = np.linspace(100.0, 900.0, len(astro))
+    astro["kt_ec"] = 0.8
+    astro["tcc"] = 0.2
+    astro["t2m_c"] = 25.0
+    astro["ws10m"] = 2.0
+
+    # 正常连续 >= 25 步通过线上缓冲校验
+    ok_df = add_24h_static_and_context_features(astro, require_context_buffer=True)
+    assert ok_df["ssrd_kt_lag4"].notna().all()
+
+    # 故意挖去 10:00 ~ 11:45 共 2 小时断档
+    gapped = astro[(astro["timestamp"] < "2026-06-01 10:00:00") | (astro["timestamp"] >= "2026-06-01 12:00:00")].copy()
+    feat_gap = add_24h_static_and_context_features(gapped, require_context_buffer=False)
+    # 12:00 的 lag4 (11:00) 落入断档区，必须为 NaN 而非错拉 09:00 的数值
+    val_1200_lag4 = feat_gap.loc[feat_gap["timestamp"] == pd.Timestamp("2026-06-01 12:00:00"), "ssrd_kt_lag4"].iloc[0]
+    assert pd.isna(val_1200_lag4)
+
+    with pytest.raises(ValueError, match="断档"):
+        add_24h_static_and_context_features(gapped, require_context_buffer=True)
+
+    with pytest.raises(ValueError, match="至少 25 步"):
+        add_24h_static_and_context_features(astro.iloc[:10].copy(), require_context_buffer=True)

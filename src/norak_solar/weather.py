@@ -124,17 +124,38 @@ def _interp_shifted(
     shift_min: float,
     target_grid: pd.DatetimeIndex,
     limit: int = 4,
+    max_gap_minutes: float | None = 90.0,
 ) -> pd.DataFrame:
-    """将小时节点整体平移 `shift_min` 分钟后，做有界内部时间线性插值（严禁跨越尾部缺失外推）。"""
+    """将小时节点整体平移 ``shift_min`` 分钟后，做有界内部时间线性插值（严禁跨越尾部缺失或跨夜长缺口外推）。
+
+    当 ``max_gap_minutes`` 不为 None 时（默认 90 分钟 = 1.5 小时），仅在相邻有效小时节点间距
+    ``<= max_gap_minutes`` 的短区间内插值，彻底阻断 ``kt_h`` 在日落至次日日出跨夜期间线性插值引入的未来泄漏。
+    """
     present = [c for c in cols if c in df_h.columns]
     sub = df_h[present].copy()
     sub.index = sub.index + pd.Timedelta(minutes=shift_min)
     union_idx = sub.index.union(target_grid)
-    return (
-        sub.reindex(union_idx)
-        .interpolate(method="time", limit=limit, limit_area="inside")
-        .reindex(target_grid)
-    )
+    reindexed = sub.reindex(union_idx)
+    interped = reindexed.interpolate(method="time", limit=limit, limit_area="inside")
+
+    if max_gap_minutes is not None and len(present) > 0:
+        max_gap = pd.Timedelta(minutes=max_gap_minutes)
+        for col in present:
+            valid_idx = reindexed[col].dropna().index
+            if len(valid_idx) == 0:
+                continue
+            ts_valid = pd.Series(valid_idx, index=valid_idx)
+            prev_ts = ts_valid.reindex(union_idx, method="ffill")
+            next_ts = ts_valid.reindex(union_idx, method="bfill")
+            # 精确命中有效节点本身或落于相邻有效节点间距 <= max_gap 内部时保留，跨夜/长断档一律置 NaN
+            in_valid_span = (
+                prev_ts.notna()
+                & next_ts.notna()
+                & ((next_ts - prev_ts) <= max_gap)
+            )
+            interped[col] = interped[col].where(in_valid_span, np.nan)
+
+    return interped.reindex(target_grid)
 
 
 def align_hourly_weather_to_15min(
@@ -184,7 +205,7 @@ def align_hourly_weather_to_15min(
     flux_lin = _interp_shifted(work, flux_cols, flux_shift_min, target_grid)
     state_lin = _interp_shifted(work, state_cols, state_shift_min, target_grid)
 
-    # 3) 晴空指数 kt 物理插值重构 ssrd_kt
+    # 3) 晴空指数 kt 物理插值重构 ssrd_kt（max_gap_minutes=90 严格阻断日落向次日日出跨夜插值）
     cs_ghi = astro_df["cs_ghi"].astype("float64")
     # 计算每个整点 H:00 对应的前一小时 [H-1:00, H-1:15, H-1:30, H-1:45] 4 格晴空均值
     cs_h_back = cs_ghi.rolling(window=4, min_periods=4).mean().shift(1).reindex(work.index)
@@ -193,7 +214,13 @@ def align_hourly_weather_to_15min(
     valid_sun_h = (cs_h_back >= 30.0) & work["ssrd"].notna()
     kt_h.loc[valid_sun_h] = (work.loc[valid_sun_h, "ssrd"] / cs_h_back.loc[valid_sun_h]).clip(0.0, 1.25)
 
-    kt_15m = _interp_shifted(kt_h.to_frame("kt_h"), ["kt_h"], flux_shift_min, target_grid)["kt_h"]
+    kt_15m = _interp_shifted(
+        kt_h.to_frame("kt_h"),
+        ["kt_h"],
+        flux_shift_min,
+        target_grid,
+        max_gap_minutes=90.0,
+    )["kt_h"]
 
     ssrd_kt = (kt_15m * cs_ghi).copy()
     # 日出/日落低高度角处（小时晴空 < 30 但当刻 cs_ghi > 0），回退到对齐后的线性辐射 ssrd_lin

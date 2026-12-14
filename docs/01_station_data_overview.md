@@ -1,7 +1,7 @@
 # 第 1 阶段：场站概况、业务目标、术语字典与数据源总览
 
 > **阅读导航（项目入口）**：本文档面向首次接触 `norak-lab-solar-forecast` 项目的开发者或评审人员，全面介绍场站物理配置、15 分钟滚动双模型业务目标、**全项目统一模型代号与评测指标字典**，以及精简去耦合后的数据源与代码规范。
-> - **配套 Notebook**：[`notebooks/01_colab_setup.ipynb`](../notebooks/01_colab_setup.ipynb)（环境初始化与 22 项单元测试自检）
+> - **配套 Notebook**：[`notebooks/01_colab_setup.ipynb`](../notebooks/01_colab_setup.ipynb)（环境初始化与 31 项单元测试自检）
 > - **全局配置**：[`config/config.yaml`](../config/config.yaml)
 > - **下一阶段**：[`docs/02_eda_analysis_report.md`](02_eda_analysis_report.md)（多源数据深度探索与异常溯源）
 
@@ -48,7 +48,7 @@
 | 模型名称 | 预测视野 | 输入信号 | 核心定位 |
 | :--- | :--- | :--- | :--- |
 | **24 小时短期基座模型** | 未来 24 小时共 **96 步**<br>（每步 15 分钟，$h = 1 \dots 96$） | 商业版 EC HRES 实时预报（4 个字段：`ssrd, tcc, t2m, ws10m`）+ `pvlib` 精确天文几何 + 截至昨日（`issue_date - 1`）的 Channel A 硬件装机与限电上限 | **纯气象驱动基座**，不依赖实时功率滞后；即使现场实时遥测短暂断联也可独立稳定交付 |
-| **4 小时超短期精修模型** | 未来 4 小时共 **16 步**<br>（每步 15 分钟，$h = 1 \dots 16$） | 24h 基座预测 + 截至最近已完结时段（`t_obs = t0 - 15min`）的自身实时残差 + 楼顶 1 分钟高信噪比天空参考信号 | **实时残差精修器**，重点压低 15 分钟 ~ 2 小时云团突变误差，并在第 16 步自然收敛至 24h 基座、实现无台阶拼接 |
+| **4 小时超短期精修模型** | 未来 4 小时共 **16 步**<br>（每步 15 分钟，$h = 1 \dots 16$） | 24h 基座预测 + 截至最近已完结时段（`t_obs = t0 - 15min`）的自身实时残差 + 楼顶 1 分钟高信噪比天空参考信号 | **实时残差精修器**，重点压低 15 分钟 ~ 2 小时云团突变误差，并在第 12~16 步经余弦收尾精确归零、与 24h 第 17 步零跳变衔接 |
 
 ### 2.2 全工程统一模型、特征与实验代号总字典（`B* / F* / M* / T* / U*`）
 
@@ -71,7 +71,7 @@
 | **24h 训练气象源**<br>（Stage 06） | **`T1`** | `T1_Day0_only`（纯 Day-0 近实况训练） | 仅用 `Day-0`（0~6h 近实况初始场）训练；特征锐利且早期 `2025-04~09` 全程为 9km，但未见过远端 24h 预报的云偏移噪声 |
 | | **`T2`** | `T2_Day1_only`（纯 Day-1 预报训练） | 仅用 `Day-1`（提前 ~24h 真实预报）训练（Stage 05 默认）；贴合远端分布，但在 0~6h 近端略保守，且早期由 0.25° 补齐 |
 | | **`T3`** | **`T3_Mix_1to1`（Day-0/Day-1 1:1 混合增强）★** | 将同一历史真实出力同时配对当日 `Day-0` 与 `Day-1` 气象，1:1 等权拼接训练（样本翻倍且按完整自然日早停零泄漏），同时兼顾 0~6h 近端锐度与 12~24h 远端抗噪；`T3b / T3c` 为降低 `Day-0` 权重至 `0.5 / 0.25` 的敏感性对照 |
-| **4h 超短期方案**<br>（Stage 07） | **`U0 ~ U3`** | 4h 超短期递进方案 | `U0` = `B0_4h` 持续法；`U1` = 24h 基座直出；**`U2` ★** = 晴空缩放双参数指数衰减（自身优先 + 楼顶救场四态兜底，生产锁定）；`U3` = LightGBM 步长条件残差（含 `U3_direct` 与 `U3_hybrid` 对照） |
+| **4h 超短期方案**<br>（Stage 07） | **`U0 ~ U3`** | 4h 超短期递进方案 | `U0` = `B0_4h` 持续法；`U1` = 24h 基座直出；**`U2` ★** = 晴空缩放双参数指数衰减 + `h=12..16` 余弦零跳变收尾（自身优先 + 楼顶救场四态兜底，生产锁定）；`U3` = LightGBM 步长条件残差（含 `U3_direct` 与 `U3_hybrid` 对照） |
 
 ### 2.3 核心评测指标口径（全部基于映射回真实物理功率 kW 后计算）
 
@@ -102,7 +102,7 @@ $$\text{RMSE}_i = \sqrt{\frac{1}{N_i} \sum_{t \in \mathcal{T}} \big(\hat{P}_i(t)
 | **`data/external/ecmwf_ifs9km_day0_hourly.csv`** | **Open-Meteo ECMWF IFS 9 km `Day-0` 存档** | `2025-04-20 ~ 2026-12-02`（100% 完整） | 9 km / 1 小时 | ① Channel A 硬件装机校准标尺；<br>② 衡量近端气象精度上限；<br>③ 第 6 阶段 Day-0 / Day-1 领域适配混合训练对照 |
 | **`data/external/ecmwf_ifs9km_prev_day1_hourly.csv`** | **Open-Meteo ECMWF IFS 9 km `previous_day1` 真实历史预报存档** | `2025-10-01 ~ 2026-12-02`（核心列 99.92%，17 天非辐射缺口由同期 0.25° 补齐） | 9 km / 1 小时 | **第 4~7 阶段唯一主评测气象源**（100% 覆盖全部 6 折 CV 与 36 天 Holdout），保留真实云量落区与过境时间偏差 |
 | **`data/external/ecmwf_ifs025_prev_day1_hourly.csv`**<br>**`data/external/ecmwf_ifs025_prev_day2_hourly.csv`** | **Open-Meteo ECMWF IFS 0.25° (~25 km) 提前 1 天 / 2 天历史预报存档** | `2025-04-20 ~ 2026-12-02`（100% 完整） | ~25 km / 1 小时 | ① 为 `ifs9km_prev_day1` 衔接 `2025-04 ~ 09` 早期训练段并透明填补 17 天非辐射缺口；<br>② `prev_day2` 预留做远端预报退化压力测试 |
-| **`data/raw/sensor/诺雅克实验中心环境传感器数据.csv`** | 场站园区内安装的本地气象传感器 | `2024-12-30 ~ 2026-10-31` | 15 min（右端点标注） | **不作为线上实时输入**；仅在清洗剔除 Modbus 极值后，离线标定园区白天微气候热岛温差常数 **`+2.08 °C`** |
+| **`data/raw/sensor/诺雅克实验中心环境传感器数据.csv`** | 场站园区内安装的本地气象传感器 | `2024-12-30 ~ 2026-10-31` | 15 min（右端点标注） | **不作为线上实时输入**；仅在清洗剔除 Modbus 极值后，在非 Holdout 期（`<= 2026-10-25`）离线标定园区白天微气候热岛温差常数 **`+2.06 °C`** |
 | **线上商业版 EC HRES 接口**（生产接入） | 气象供应商提供的商业级 ECMWF HRES 实时预报 | 线上实时滚动未来 24~72h（无历史回溯） | 9 km / 1 小时 | 线上推理唯一气象输入。离线 `data/external/` 已统一换算为与商业 EC HRES 100% 一致的字段名与单位 |
 
 ### 3.1 商业版 EC HRES 字段白名单
@@ -139,7 +139,7 @@ $$\text{RMSE}_i = \sqrt{\frac{1}{N_i} \sum_{t \in \mathcal{T}} \big(\hat{P}_i(t)
   - `dataset_15min_day1_forecast.csv`：**主建模与主评测最终拼接宽表**（逆变器 + 天文 + Day-1 预报）
   - `dataset_15min_day0_initial.csv`：**近端对照/增强最终拼接宽表**（逆变器 + 天文 + Day-0 初始场）
   - `station_daily_capacity.csv`：每台机每日 Channel A 因果硬件装机与削顶上限表
-  - 阶段实验产物：`cleaning_metadata.json`、`baselines_oof_day1.csv`、`baselines_oof_day0.csv`、`baselines_cv_summary.json`、`selected_features_24h.json`、`stage05_ablation_summary.json`。
+  - 阶段实验产物：`cleaning_metadata.json`、`baselines_oof_day1.csv`、`baselines_oof_day0.csv`、`baselines_cv_summary.json`、`selected_features_24h.json`、`stage05_ablation_summary.json`、`oof_24h_base_day1.csv`、`oof_24h_base_day0.csv`、`stage06_modeling_summary.json`、`stage07_ultrashort_and_holdout_summary.json`。
 
 ---
 

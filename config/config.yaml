@@ -65,7 +65,7 @@ weather:
   alignment:
     flux_shift_min: -37.5      # 累计/平均通量 (ssrd, tp, sf)：整点 H:00 代表 [H-1, H] 均值，物理中点 H-30m 对齐左标注 t+7.5m
     state_shift_min: -30.0     # 状态量 (t2m, sp, rh, ws10m, tcc)：经实测温压双变量扫描的最优对齐偏移
-  microclimate_daytime_temp_bias_c: 2.08  # 离线传感器标定的白天场站局地热岛温差（°C），用于 Faiman 背板温度特征估算
+  microclimate_daytime_temp_bias_c: 2.06  # 离线传感器在非 Holdout 期 (<=2026-10-25) 标定的白天热岛温差（°C），用于 Faiman 背板温度特征估算
 
 # 8 台光伏逆变器元数据（7 台活跃建模，总额定 540 kW；停车场北-4号自 2026-01-22 停更暂归档忽略）
 stations:
@@ -152,7 +152,7 @@ forecast:
       - "楼顶-1号光伏"
       - "楼顶-2号光伏"
       - "楼顶-3号光伏"
-    handoff_smooth_steps: 16
+    tail_taper_start_h: 12                   # 余弦平滑收尾起始步长 (h=12..16 平滑衰减至 0，消除 h=16->17 拼接台阶跳变)
 
 # 评测指标与验证切分配置
 evaluation:

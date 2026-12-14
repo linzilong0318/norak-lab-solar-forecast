@@ -206,3 +206,81 @@ def test_u2_closed_form_recovery_and_u3_registry_roundtrip(tmp_path):
         np.testing.assert_allclose(d1, d2, atol=1e-7)
         np.testing.assert_allclose(p1, p2, atol=1e-6)
         assert np.all(d2[no_sig] == 0.0)
+
+
+def test_4h_tail_taper_exact_zero_handoff_and_no_double_taper_u3_hybrid():
+    """回归测试（P1-3 / P1-4）：启用 tail_taper_start_h=12 后 h=16 残差精确归零，且 U3_hybrid 仅施加一次收尾。"""
+    panel, base_df, daily_cap = _make_synthetic_4h_data(seed=29)
+    rt = prepare_panel_with_rt_signals(panel, base_df)
+    va = build_rolling_4h_feature_frame(rt, daily_cap, "2026-06-19", "2026-06-21", horizon_steps=16, for_training=False)
+
+    bundle_taper = train_production_4h_model(
+        rt,
+        daily_cap,
+        train_end="2026-06-18",
+        selected_mode="u2",
+        tail_taper_start_h=12,
+        train_u3_companion=True,
+        u3_lgb_params={"n_jobs": 1, "min_child_samples": 30},
+        max_estimators=60,
+        early_stopping_rounds=15,
+    )
+    # 同权重但无收尾的对照组（用于精确校验单次收尾系数）
+    bundle_raw = {**bundle_taper, "tail_taper_start_h": None}
+
+    h16 = (va["horizon_h"] == 16).to_numpy()
+    h13_act = (
+        (va["horizon_h"] == 13).to_numpy()
+        & (~va["is_night"].to_numpy(dtype=bool))
+        & va["has_any_rt_signal"].to_numpy(dtype=bool)
+    )
+    expected_taper_13 = 0.5 * (1.0 + np.cos(np.pi * (13.0 - 11.0) / 5.0))
+
+    for mode in ("u2", "u3_hybrid"):
+        d_tap, p_tap = predict_4h_bundle(bundle_taper, va, mode=mode)
+        d_raw, _ = predict_4h_bundle(bundle_raw, va, mode=mode)
+        # h=16 必须精确归零，与 24h 基座 pred_u1 零台阶衔接
+        assert np.all(d_tap[h16] == 0.0)
+        np.testing.assert_allclose(p_tap[h16], va["pred_u1"].to_numpy()[h16], atol=1e-6)
+        # h=13 必须精确等于单次余弦收尾（若 U3_hybrid 存在双重收尾则该断言必定失败！）
+        np.testing.assert_allclose(d_tap[h13_act], d_raw[h13_act] * expected_taper_13, atol=1e-6)
+
+
+def test_daytime_rooftop_gateway_outage_fallback_to_u1():
+    """回归测试（P1-2）：楼顶共享网关断联期白天行（pred_u1 > 0）必须真实触发无信号兜底，100% 退回 U1。"""
+    panel, base_df, daily_cap = _make_synthetic_4h_data(seed=41)
+    rt = prepare_panel_with_rt_signals(panel, base_df)
+    bundle = train_production_4h_model(
+        rt,
+        daily_cap,
+        train_end="2026-06-18",
+        selected_mode="u2",
+        tail_taper_start_h=12,
+        train_u3_companion=True,
+        u3_lgb_params={"n_jobs": 1, "min_child_samples": 30},
+        max_estimators=50,
+        early_stopping_rounds=15,
+    )
+    # include_all_target_rows=True 保留断联期白天目标行，避免被 is_valid_eval_net 过滤掉只剩夜间 0 行
+    rdf_all = build_rolling_4h_feature_frame(
+        rt,
+        daily_cap,
+        "2026-06-22",
+        "2026-06-22",
+        horizon_steps=16,
+        for_training=False,
+        include_all_target_rows=True,
+    )
+    day_roof_outage = rdf_all[
+        (rdf_all["area_group"] == "楼顶")
+        & (~rdf_all["is_night"])
+        & (rdf_all["obs_time"].dt.normalize() == pd.Timestamp("2026-06-22"))
+        & (rdf_all["pred_u1"] > 1.0)
+    ].copy()
+    assert len(day_roof_outage) > 50
+    assert (~day_roof_outage["has_any_rt_signal"]).all()
+
+    for mode in ("u2", "u3_hybrid"):
+        d_out, p_out = predict_4h_bundle(bundle, day_roof_outage, mode=mode)
+        assert np.all(d_out == 0.0)
+        np.testing.assert_allclose(p_out, day_roof_outage["pred_u1"].to_numpy(), atol=1e-6)

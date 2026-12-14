@@ -7,6 +7,7 @@ import pandas as pd
 
 from norak_solar.capacity import (
     attach_issue_date_causal_capacity,
+    build_quality_masks,
     compute_fold_train_segment_capacity,
     estimate_channel_a_capacity,
 )
@@ -179,3 +180,50 @@ def test_issue_date_causal_mapping_blocks_cross_midnight_peek():
     out = attach_issue_date_causal_capacity(rolling, daily_cap)
     assert out.loc[0, "c_eff_issue_causal_kw"] == 60.0
     assert out.loc[1, "c_eff_issue_causal_kw"] == 90.0
+
+
+def test_quality_masks_and_channel_a_handle_object_bool_nan_columns():
+    """回归测试（P0-1）：含 NaN 的 object 类型布尔列（pandas 3.x left-merge 典型产物）必须正确屏蔽异常零日。"""
+    panel, tel, astro, cfg = _make_synthetic_panel()
+    abn_day = pd.Timestamp("2026-05-15")
+    # 故意构造 object dtype 且含 np.nan 的布尔列，复现 pandas 3.1.2 `~object` 静默失效陷阱
+    abn_col = pd.Series(np.nan, index=panel.index, dtype="object")
+    abn_col.loc[panel["date"] == abn_day] = True
+    panel["is_abnormal_zero_day"] = abn_col
+    panel["is_rooftop_gateway_outage"] = False
+    panel["is_ec_ssrd_missing"] = pd.Series(False, index=panel.index, dtype="object")
+    panel["power_norm"] = panel["active_power_kw"] / 75.0
+
+    masked = build_quality_masks(panel)
+    assert masked["is_valid_eval_net"].dtype == bool
+    assert masked["is_valid_train"].dtype == bool
+    abn_rows = masked["date"] == abn_day
+    assert (~masked.loc[abn_rows, "is_valid_eval_net"]).all()
+    assert (~masked.loc[abn_rows, "is_valid_train"]).all()
+    assert masked.loc[~abn_rows, "is_valid_eval_net"].any()
+
+    # estimate_channel_a_capacity 中也必须过滤掉 object-dtype 的 is_abnormal_zero_day 行
+    cap = estimate_channel_a_capacity(panel, tel, astro, cfg)
+    abn_cap = cap[cap["date"] == abn_day]
+    assert (abn_cap["n_nc_obs"] == 0).all()
+
+
+def test_rooftop_channel_a_suppresses_1day_outlier_and_tracks_2day_step():
+    """回归测试（A2）：楼顶通道 A 必须吸收单日组串异常毛刺，同时准确锁定连续 2 日确认的真实减串阶跃。"""
+    panel, tel, astro, cfg = _make_synthetic_panel()
+    tel_mod = tel.copy()
+    # 在 5 月 15 日注入 1 天单日异常掉串（10 -> 5 -> 10）
+    spike_mask = (tel_mod["station_id"] == "楼顶-1号光伏") & (tel_mod["date"] == pd.Timestamp("2026-05-15"))
+    tel_mod.loc[spike_mask, "eff_string_eq"] = 5.0
+    tel_mod.loc[spike_mask, "active_string_count"] = 5.0
+
+    cap = estimate_channel_a_capacity(panel, tel_mod, astro, cfg)
+    r1 = cap[cap["station_id"] == "楼顶-1号光伏"].set_index("date")
+
+    # 单日毛刺不得触发拓扑重置，也不得拉塌 5 月 16 日的有效容量
+    assert not bool(r1.loc[pd.Timestamp("2026-05-15"), "channel_a_topo_reset"])
+    assert r1.loc[pd.Timestamp("2026-05-16"), "eff_string_eq_causal"] > 9.5
+
+    # 6 月 1 日起真实永久减串（10 -> 8），在连续 2 个可观测日（6 月 2 日）确认重置并于 6 月 3 日生效
+    assert bool(r1.loc[pd.Timestamp("2026-06-02"), "channel_a_topo_reset"])
+    assert np.isclose(r1.loc[pd.Timestamp("2026-06-03"), "eff_string_eq_causal"], 8.0, atol=0.1)
