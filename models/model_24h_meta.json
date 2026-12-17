@@ -1,0 +1,69 @@
+{
+  "model_stage": "stage06_24h_short_term_base",
+  "arch": "M3",
+  "weather_strategy": "T3_Mix_1to1",
+  "train_end": "2026-10-25",
+  "num_trees": 159,
+  "model_file": "model_24h.txt",
+  "feature_cols": [
+    "ssrd_kt",
+    "tcc",
+    "t2m_c",
+    "ws10m",
+    "solar_elevation",
+    "solar_azimuth",
+    "cs_ghi",
+    "kt_ec",
+    "t_cell_faiman",
+    "eff_ghi_temp_adj",
+    "ssrd_kt_lag4",
+    "ssrd_kt_lead4",
+    "ssrd_kt_lag8",
+    "ssrd_kt_lead8",
+    "ssrd_kt_ramp_2h",
+    "kt_ec_roll_mean_9",
+    "kt_ec_roll_std_9",
+    "kt_ec_roll_mean_25",
+    "tcc_roll_mean_25",
+    "area_group",
+    "inverter_model",
+    "day_of_year",
+    "station_id"
+  ],
+  "categorical_cols": [
+    "area_group",
+    "inverter_model",
+    "station_id"
+  ],
+  "cat_categories": {
+    "area_group": [
+      "停车场北",
+      "停车场南",
+      "楼顶"
+    ],
+    "inverter_model": [
+      "parking_30kw",
+      "rooftop_150kw",
+      "rooftop_new_120kw"
+    ],
+    "station_id": [
+      "停车场北-5号光伏",
+      "停车场南-1号光伏",
+      "停车场南-2号光伏",
+      "停车场南-3号光伏",
+      "楼顶-1号光伏",
+      "楼顶-2号光伏",
+      "楼顶-3号光伏"
+    ]
+  },
+  "postprocess": {
+    "daytime_elevation_deg": 0.0,
+    "upper_ratio": 1.15
+  },
+  "required_online_ec_hres_fields": [
+    "ssrd",
+    "tcc",
+    "t2m",
+    "ws10m"
+  ]
+}

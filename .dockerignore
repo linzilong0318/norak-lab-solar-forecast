@@ -1,0 +1,13 @@
+.git/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+cache/*
+!cache/.gitkeep
+src/export_model.py
+inference_input.json
+README.md
+uv.lock
+.DS_Store

@@ -1,0 +1,60 @@
+# ==================================================================
+# Stage 1: 依赖构建（ARM 打包机原生执行，交叉安装 amd64 的 Python 3.11 包）
+# ==================================================================
+FROM --platform=$BUILDPLATFORM dev-test-harbor.chintx.com:30080/infra/python:3.11.18-slim AS deps
+
+WORKDIR /deps
+
+# 关键参数说明：
+#   --target=/install        装到独立目录，方便整体拷贝
+#   --platform manylinux...  告诉 pip "我要的是 x86_64 的 wheel"
+#   --python-version 3.11    目标解释器版本（决定 wheel 的 cp311 标签匹配）
+#   --only-binary=:all:      只接受预编译 wheel，禁止源码编译
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --target=/install \
+    --platform manylinux2014_x86_64 \
+    --platform manylinux_2_17_x86_64 \
+    --platform manylinux_2_28_x86_64 \
+    --platform manylinux1_x86_64 \
+    --platform manylinux2010_x86_64 \
+    --python-version 3.11 \
+    --only-binary=:all: \
+    "numpy>=1.26,<3" "pandas>=2.2" "scipy>=1.12" "pvlib>=0.10" \
+    "lightgbm>=4.3" "pyyaml>=6.0.1" \
+    "fastapi>=0.110" "uvicorn>=0.27" \
+    "nacos-sdk-python==1.0.0" "requests>=2.31" "cryptography>=42.0"
+
+
+# ==================================================================
+# Stage 2: 运行时镜像（目标平台 amd64，本阶段零 RUN，无需模拟器）
+# ==================================================================
+FROM --platform=linux/amd64 dev-test-harbor.chintx.com:30080/infra/python:3.11.18-slim-amd AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai
+
+WORKDIR /app
+
+# 整体拷贝交叉安装好的依赖
+COPY --from=deps /install /usr/local/lib/python3.11/site-packages
+
+# --chown 直接设置属主 1000:1000，替代 RUN chown（含可写 cache 目录）
+COPY --chown=1000:1000 src/__init__.py src/config.py src/logging_setup.py \
+     src/crypto_utils.py src/nacos_client.py src/weather_client.py \
+     src/weather_align.py src/features.py src/capacity_tracker.py \
+     src/postprocess.py src/inference_base.py src/inference_24h.py \
+     src/inference_4h.py src/service_solar_forecast.py src/cli_infer.py ./src/
+COPY --chown=1000:1000 models/model_24h.txt models/model_24h_meta.json \
+     models/model_4h_u2.json models/capacity_state_init.json ./models/
+COPY --chown=1000:1000 cache/.gitkeep ./cache/
+
+# 数字 UID 替代 RUN useradd（零 RUN，不触发 QEMU 模拟）
+USER 1000:1000
+
+EXPOSE 8008
+
+# 部署时通过 -e 注入：NACOS_IPADDR / NACOS_NAMESPACE / NACOS_USERNAME /
+# NACOS_PASSWORD(ENC:v1:...) / DEPLOYMENT_NAME / DEPLOYMENT_PROJECT_UID / AUTH_KEY /
+# SERVICE_PORT / SERVICE_IP / CACHE_DIR / LOG_LEVEL 等
+CMD ["python", "-m", "src.service_solar_forecast"]

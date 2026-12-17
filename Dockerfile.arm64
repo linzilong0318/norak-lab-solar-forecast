@@ -1,0 +1,35 @@
+# 诺雅克光伏发电预测推理服务（linux/arm64，Python 3.11）
+FROM --platform=linux/arm64 dev-test-harbor.chintx.com:30080/infra/python:3.11.18-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai
+
+WORKDIR /app
+
+# 推理运行时依赖（与 pyproject.toml dependencies 保持一致），使用清华源
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    "numpy>=1.26,<3" "pandas>=2.2" "scipy>=1.12" "pvlib>=0.10" \
+    "lightgbm>=4.3" "pyyaml>=6.0.1" \
+    "fastapi>=0.110" "uvicorn>=0.27" \
+    "nacos-sdk-python==1.0.0" "requests>=2.31" "cryptography>=42.0"
+
+# 仅拷贝推理必需的代码（不含 export_model.py 等离线工具）
+COPY src/__init__.py src/config.py src/logging_setup.py \
+     src/crypto_utils.py src/nacos_client.py src/weather_client.py \
+     src/weather_align.py src/features.py src/capacity_tracker.py \
+     src/postprocess.py src/inference_base.py src/inference_24h.py \
+     src/inference_4h.py src/service_solar_forecast.py src/cli_infer.py ./src/
+COPY models/model_24h.txt models/model_24h_meta.json \
+     models/model_4h_u2.json models/capacity_state_init.json ./models/
+COPY cache/.gitkeep ./cache/
+
+RUN useradd -m appuser && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8008
+
+# 部署时通过 -e 注入：NACOS_IPADDR / NACOS_NAMESPACE / NACOS_USERNAME /
+# NACOS_PASSWORD(ENC:v1:...) / DEPLOYMENT_NAME / DEPLOYMENT_PROJECT_UID / AUTH_KEY /
+# SERVICE_PORT / SERVICE_IP / CACHE_DIR / LOG_LEVEL 等
+CMD ["python", "-m", "src.service_solar_forecast"]

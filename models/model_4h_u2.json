@@ -1,0 +1,26 @@
+{
+  "model_stage": "stage07_4h_ultrashort_residual",
+  "selected_mode": "u2",
+  "coupling_mode": "oof_residual",
+  "horizon_steps": 16,
+  "train_end": "2026-10-25",
+  "rooftop_reference_stations": [
+    "楼顶-1号光伏",
+    "楼顶-2号光伏",
+    "楼顶-3号光伏"
+  ],
+  "tail_taper_start_h": 12,
+  "postprocess": {
+    "daytime_elevation_deg": 0.0,
+    "upper_ratio": 1.15
+  },
+  "u2_params": {
+    "alpha": 0.708642511481011,
+    "tau_steps": 13.776278589125397,
+    "half_life_min": 143.23482993990913,
+    "w_self": 1.0,
+    "allow_rooftop_fallback": true,
+    "use_cs_scaling": true,
+    "train_mse": 0.019179208437957257
+  }
+}

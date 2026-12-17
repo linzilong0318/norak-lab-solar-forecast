@@ -13,23 +13,9 @@ build/
 venv/
 env/
 
-# Jupyter / Colab
-.ipynb_checkpoints/
-kernel-ipc-*
-
-# Processed & intermediate data (keep data/raw/ and .gitkeep)
-data/interim/*
-!data/interim/.gitkeep
-data/processed/*
-!data/processed/.gitkeep
-data/external/*
-!data/external/.gitkeep
-
-# Model weights & checkpoints
-models/checkpoints/*
-!models/checkpoints/.gitkeep
-models/registry/*
-!models/registry/.gitkeep
+# Runtime local cache (keep .gitkeep for Docker COPY --chown)
+cache/*
+!cache/.gitkeep
 
 # Logs & OS
 logs/
